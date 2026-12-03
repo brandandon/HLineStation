@@ -19,6 +19,9 @@ def test_manager_selection_and_cancel(tmp_path,monkeypatch):
     monkeypatch.setattr(Worker,'start',lambda self:None)
     w.start(); assert w.worker.selected==['gain']
     w.cancel(); assert w.worker.cancel.is_set()
+    w.update_case('gain','canceled','')
+    assert w.progress.value()==0
+    assert 'executed' in w.progress.format()
     w.unlock(); assert w.go.isEnabled()
     w.close(); qt.processEvents()
 

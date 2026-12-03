@@ -130,10 +130,12 @@ def run(root, driver_root, groups):
         n=len(rows()); wall=time.monotonic(); start(); pause(20)
         acquired=w.integ.t_total; elapsed=time.monotonic()-wall
         description=w.device_desc
+        diagnostics=dict(w.integ.receiver_diagnostics)
+        assert diagnostics.get('driver_center_hz')==diagnostics.get('requested_center_hz')==1420405750
         stop(); assert len(rows())==n+1
         for _ in range(2): start(); stop()
         assert len(rows())==n+3
-        return dict(device=description,wall_seconds=elapsed,acquired_seconds=acquired,
+        return dict(device=description,receiver_diagnostics=diagnostics,wall_seconds=elapsed,acquired_seconds=acquired,
                     acquired_to_wall_ratio=acquired/elapsed, saved_segments=3)
     def live_settings():
         n=len(rows()); start()
@@ -142,6 +144,7 @@ def run(root, driver_root, groups):
         for key,value in changes:
             old=w.cfg[key]; settings(**{key:value}); acquire()
             saved=rows(); assert len(saved)==n+1 and saved[-1]['settings'][key]==old
+            assert saved[-1]['reason']=='settings_change'
             evidence.append(dict(setting=key,before=old,after=value,receiver_description=w.device_desc)); n+=1
         stop(); saved=rows(); assert len(saved)==n+1
         assert all(saved[-1]['settings'][k]==v for k,v in changes)
@@ -152,6 +155,10 @@ def run(root, driver_root, groups):
         assert w.integ.background_valid(w._bg_key()); cid=w.integ.background_calibration_id
         assert cid; settings(gain=40.2); acquire(); assert not w.integ.background_valid(w._bg_key())
         settings(gain=36.4); acquire(); assert w.integ.background_valid(w._bg_key())
+        rejected=rows()[-1]['processing_provenance']['background_calibration']
+        assert rejected['available'] and not rejected['compatible_at_save']
+        assert rejected['applied_in_recomputed_save_view'] is False
+        assert 'gain' in rejected['mismatched_identity_fields']
         assert w.integ.background_calibration_id==cid
         archived=Path(user_dir())/'calibrations'/f'{cid}.npz'
         with np.load(archived,allow_pickle=False) as saved:

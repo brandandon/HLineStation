@@ -109,7 +109,7 @@ class SettingsDialog(QDialog):
         w["observation_dir"] = QLineEdit(str(cfg.get("observation_dir", "")))
         w["observation_dir"].setPlaceholderText("Default: Documents/H-Line Station/Observations")
         fl.addRow("Observation folder", w["observation_dir"])
-        fl.addRow("", QLabel("Existing observations are not moved automatically.\nRestart after changing this folder."))
+        fl.addRow("", QLabel("Existing observations are not moved automatically.\nNew observations use the new folder after applying settings."))
         tabs.addTab(t, "Storage")
 
         # processing

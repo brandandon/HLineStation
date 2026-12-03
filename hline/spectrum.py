@@ -57,6 +57,7 @@ class SpectrumWidget(pg.GraphicsLayoutWidget):
         self.title = pg.TextItem("", color=(220, 230, 245), anchor=(0, 0))
         self.title.setParentItem(self.plot.vb)
         self.title.setPos(8, 4)
+        self.title.hide()
         self.peak_items = []
         self._vrange = None
         self._font_scale = 1.0
@@ -84,13 +85,21 @@ class SpectrumWidget(pg.GraphicsLayoutWidget):
             self._vrange = (vmin, vmax)
             self.plot.setXRange(vmin, vmax, padding=0)
 
+    def _set_title(self, title):
+        # Qt plot title is layout-managed; split long diagnostic text onto lines.
+        import html
+        import textwrap
+        self.setToolTip(title)
+        lines = textwrap.wrap(title, width=max(24, int(self.width()/9))) or [""]
+        self.plot.setTitle("<br>".join(html.escape(line) for line in lines), size=f"{10 * self._font_scale:.1f}pt")
+
     def display(self, res, corr, title="", show_spikes=True, yrange=None):
         self.top_axis.corr = corr
         self.top_axis.picture = None
         self.top_axis.update()
         if res is None:
             self.curve.setData([], [])
-            self.title.setText(title)
+            self._set_title(title)
             return
         v, y = res["v"], res["y"]
         self.curve.setData(v, y)
@@ -128,4 +137,4 @@ class SpectrumWidget(pg.GraphicsLayoutWidget):
                 reg.setZValue(-10)
                 self.plot.addItem(reg)
                 self.peak_items.append(reg)
-        self.title.setText(title)
+        self._set_title(title)

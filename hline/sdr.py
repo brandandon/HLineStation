@@ -17,6 +17,7 @@ class ReceiverThread(QThread):
     spectrum = Signal(object, float)      # (power array, seconds of data)
     status = Signal(str, bool)            # (message, is_error)
     opened = Signal(str)                  # description of device
+    diagnostics = Signal(object)          # driver-reported receiver identity and tuning
     bgProgress = Signal(float)            # 0..1 while an auto-background is running
     bgDone = Signal(object)               # averaged off-frequency spectrum (or None on failure)
     acquisitionEnded = Signal(str, bool)  # reason, unexpected (device error or unrequested exit)
@@ -69,10 +70,17 @@ class RtlSdrThread(ReceiverThread):
             if idx < 0 or idx >= n:
                 raise IOError("Device index %d requested but only %d dongle(s) found" % (idx, n))
             sdr = rtlsdr_lite.RtlSdr(idx)
+            expected_serial = c.get("expected_usb_serial")
+            if expected_serial and sdr.usb_serial() != expected_serial:
+                raise IOError("RTL-SDR serial does not match interrupted receiver; automatic retry refused")
             sdr.set_sample_rate(rate)
             sdr.set_center_freq(float(c["center_mhz"]) * 1e6)
             sdr.set_ppm(int(c.get("ppm", 0)))
             g = sdr.set_gain(c.get("gain", "auto"))
+            diag = sdr.verify_tuning(float(c["center_mhz"]) * 1e6)
+            diag["applied_gain"] = g
+            self.diagnostics.emit(diag)
+            print("RTL-SDR tuning diagnostics:", diag, flush=True)
             bias = ""
             if c.get("bias_tee", False):
                 try:
@@ -101,6 +109,7 @@ class RtlSdrThread(ReceiverThread):
                     try:
                         for side_i, sign in enumerate((+1, -1)):
                             sdr.set_center_freq(center_hz + sign * offset * 1e6)
+                            sdr.verify_tuning(center_hz + sign * offset * 1e6)
                             sdr.reset_buffer()
                             sdr.read_samples(block)  # settle after retune
                             for k in range(per_side):
@@ -115,6 +124,7 @@ class RtlSdrThread(ReceiverThread):
                                 self.bgProgress.emit((side_i * per_side + k + 1) / (2 * per_side))
                     finally:
                         sdr.set_center_freq(center_hz)
+                        sdr.verify_tuning(center_hz)
                         sdr.reset_buffer()
                         if self._running:
                             sdr.read_samples(block)

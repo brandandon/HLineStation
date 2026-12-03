@@ -2,19 +2,21 @@
 setlocal
 cd /d "%~dp0"
 set "PYTHON=%~dp0.venv\Scripts\python.exe"
-if not exist "%PYTHON%" set "PYTHON=%USERPROFILE%\Downloads\HLineStation\.venv\Scripts\python.exe"
-if not exist "%PYTHON%" (
-    echo Python environment not found. See acceptance\README.md for launch instructions.
-    pause
-    exit /b 1
-)
-"%PYTHON%" -c "import PySide6, pytest, numpy, pyqtgraph, ephem, erfa"
-if errorlevel 1 (
-    echo Required test dependencies are missing. No dependencies were installed automatically.
-    echo See acceptance\README.md.
-    pause
-    exit /b 1
-)
+call :check_python
+if not errorlevel 1 goto launch
+set "PYTHON=%USERPROFILE%\Downloads\HLineStation\.venv\Scripts\python.exe"
+call :check_python
+if not errorlevel 1 goto launch
+echo No suitable Python environment found. Requires PySide6, pytest, numpy, pyqtgraph, ephem and erfa.
+echo See acceptance\README.md. Nothing was installed automatically.
+pause
+exit /b 1
+:launch
 "%PYTHON%" acceptance\test_manager.py
-if errorlevel 1 pause
-endlocal
+set "RESULT=%errorlevel%"
+if not "%RESULT%"=="0" pause
+exit /b %RESULT%
+:check_python
+if not exist "%PYTHON%" exit /b 1
+"%PYTHON%" -c "import PySide6, pytest, numpy, pyqtgraph, ephem, erfa" >nul 2>&1
+exit /b %errorlevel%

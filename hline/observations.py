@@ -17,6 +17,7 @@ import numpy as np
 
 from .paths import observation_dir, user_dir
 from .config import beam_width
+from .processing import calibration_key
 
 SCHEMA_VERSION = 1
 
@@ -130,17 +131,29 @@ class ObservationStore:
         return ObservationStore._validate(power, metadata)
 
     @staticmethod
-    def _background_provenance(integ):
+    def _background_provenance(integ, cfg=None):
         """Describe the calibration available at save time; do not claim it was applied."""
         bg = getattr(integ, "background", None)
         key = getattr(integ, "background_key", None)
         if bg is None or key is None:
-            return {"available": False}
+            return {"available": False, "compatible_at_save": False, "applied_to_saved_raw_psd": False, "applied_in_recomputed_save_view": False}
         arr = np.asarray(bg, dtype="<f8")
-        if arr.ndim != 1 or not np.all(np.isfinite(arr)):
-            return {"available": False, "warning": "invalid background array"}
+        if arr.ndim != 1 or not np.all(np.isfinite(arr)) or np.any(arr <= 0):
+            return {"available": False, "compatible_at_save": False, "applied_to_saved_raw_psd": False, "warning": "invalid background array"}
+        current = None if cfg is None else calibration_key(cfg, getattr(integ, "receiver_diagnostics", None))
+        mismatch_names = ("source", "device_index", "center_mhz", "nfft", "sample_rate", "gain", "ppm", "bias_tee", "usb_serial")
+        from itertools import zip_longest
+        view = getattr(integ, "save_view", None) or {}
+        compatible = integ.background_valid(current) if current is not None and hasattr(integ, "background_valid") else None
+        mismatch = [name for name, (a, b) in zip(mismatch_names, zip_longest(key, current or key))
+                    if a != b] if compatible is False else []
         return {
             "available": True,
+            "compatible_at_save": compatible,
+            "applied_to_saved_raw_psd": False,
+            "display_application_verified": False,
+            "applied_in_recomputed_save_view": view.get("background_applied"),
+            "mismatched_identity_fields": mismatch,
             "identity": list(key),
             "spectrum_sha256": hashlib.sha256(arr.tobytes()).hexdigest(),
             "spectrum_bins": int(arr.size),
@@ -159,6 +172,7 @@ class ObservationStore:
             "saved_utc": utc_stamp(), "started_utc": started_utc,
             "reason": reason, "synthetic": cfg.get("source") == "simulator",
             "settings": {k: cfg.get(k) for k in keys},
+            "receiver_diagnostics": dict(getattr(integ, "receiver_diagnostics", {}) or {}),
             "pointing": dict(pointing), "spectrum_count": int(integ.n),
             "elapsed_integration_s": float(integ.t_total),
             "effective_integration_s": float(integ.effective_time(float(cfg["integration_s"]))),
@@ -186,12 +200,13 @@ class ObservationStore:
             "processing_provenance": {
                 "raw_saved_spectrum": "unprocessed averaged linear PSD",
                 "view_mode_at_save": cfg.get("mode"),
+                "recomputed_view_at_save": getattr(integ, "save_view", None),
                 "processing_settings": {k: cfg.get(k) for k in (
                     "baseline_order", "line_window_kms", "band_use_fraction",
                     "dc_notch", "smooth_kms", "remove_spikes", "spike_max_kms",
                     "peak_sigma", "show_peaks", "auto_bg_offset_mhz",
                     "auto_bg_seconds")},
-                "background_calibration": self._background_provenance(integ),
+                "background_calibration": self._background_provenance(integ, cfg),
             },
             "velocity_reference_frame": "receiver topocentric (processing may apply optional LSR correction)",
         }

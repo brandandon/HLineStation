@@ -40,10 +40,17 @@ def fingerprint(root=ROOT):
         if p.suffix.lower() in ('.py','.txt','.yml','.yaml','.json','.csv','.md'):
             b = b.replace(b'\r\n',b'\n').replace(b'\r',b'\n')
         normalized[key] = hashlib.sha256(b).hexdigest()
+    import shutil
+    git_exe = shutil.which('git')
+    if not git_exe and sys.platform == 'win32':
+        desktop = Path(os.environ.get('LOCALAPPDATA', '')) / 'GitHubDesktop'
+        candidates = sorted(desktop.glob('app-*/resources/app/git/cmd/git.exe'), reverse=True)
+        if candidates:
+            git_exe = str(candidates[0])
     git = {}
     for key,cmd in [('commit',['rev-parse','HEAD']),('status',['status','--porcelain','--untracked-files=no'])]:
         try:
-            git[key] = subprocess.check_output(['git',*cmd],cwd=root,stderr=subprocess.DEVNULL,text=True,timeout=5).strip()
+            git[key] = subprocess.check_output([git_exe or 'git',*cmd],cwd=root,stderr=subprocess.DEVNULL,text=True,timeout=5).strip()
         except (OSError, subprocess.SubprocessError): git[key] = None
     return {'git':git,'source_sha256':raw,'normalized_sha256':normalized}
 

@@ -64,6 +64,12 @@ def _load():
     L.rtlsdr_reset_buffer.argtypes = [p]
     L.rtlsdr_read_sync.argtypes = [p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
     L.rtlsdr_get_tuner_type.argtypes = [p]
+    if hasattr(L, "rtlsdr_get_usb_strings"):
+        L.rtlsdr_get_usb_strings.argtypes = [p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        L.rtlsdr_get_usb_strings.restype = ctypes.c_int
+    if hasattr(L, "rtlsdr_get_direct_sampling"):
+        L.rtlsdr_get_direct_sampling.argtypes = [p]
+        L.rtlsdr_get_direct_sampling.restype = ctypes.c_int
     if hasattr(L, "rtlsdr_set_bias_tee"):
         L.rtlsdr_set_bias_tee.argtypes = [p, ctypes.c_int]
     return L
@@ -89,6 +95,35 @@ class RtlSdr:
         if r < 0:
             raise IOError("Could not open RTL-SDR #%d (error %d)" % (index, r))
         self.tuner = TUNERS.get(L.rtlsdr_get_tuner_type(self.dev), "?")
+
+    def usb_serial(self):
+        """Read actual opened device; missing optional API means unverified identity."""
+        getter = getattr(self.L, "rtlsdr_get_usb_strings", None)
+        if getter is None:
+            return None
+        manufacturer, product, serial = (ctypes.create_string_buffer(256) for _ in range(3))
+        if getter(self.dev, manufacturer, product, serial) != 0:
+            return None
+        return serial.value.decode("utf-8", errors="replace").strip() or None
+
+    def tuning_diagnostics(self, requested_hz):
+        """Read driver-reported state, not an independent RF or PLL measurement."""
+        actual = int(self.L.rtlsdr_get_center_freq(self.dev))
+        getter = getattr(self.L, "rtlsdr_get_direct_sampling", None)
+        direct = int(getter(self.dev)) if getter is not None else None
+        direct = direct if direct in (0, 1, 2) else None
+        return {"usb_serial": self.usb_serial(), "tuner": self.tuner,
+                "requested_center_hz": int(round(requested_hz)), "driver_center_hz": actual,
+                "direct_sampling_mode": direct, "rf_frequency_verified": False,
+                "pll_lock_verified": False, "serial_uniqueness_verified": False}
+
+    def verify_tuning(self, requested_hz):
+        diag = self.tuning_diagnostics(requested_hz)
+        if diag["driver_center_hz"] != diag["requested_center_hz"]:
+            raise IOError("RTL-SDR driver center-frequency readback differs from request")
+        if requested_hz >= 30e6 and diag["direct_sampling_mode"] in (1, 2):
+            raise IOError("RTL-SDR reports direct sampling at a tuner-band frequency")
+        return diag
 
     def _chk(self, r, what):
         if r < 0:

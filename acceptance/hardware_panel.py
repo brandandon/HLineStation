@@ -22,7 +22,7 @@ class HardwarePanel(QWidget):
         self.driver=Path.home()/'Downloads'/'HLineStation'
         layout=QVBoxLayout(self)
         layout.addWidget(QLabel('Guided physical RTL-SDR bench tests'))
-        warning=QLabel('Disconnect the Discovery Dish/LNA and any DC-short RF load. Use a suitable DC-safe antenna or DC-blocked termination. Some RTL-SDR models have an always-on bias tee; software OFF does not remove that voltage. Close all SDR programs. Connect exactly one RTL-SDR. No RSP1B tests yet.')
+        warning=QLabel('Disconnect the Discovery Dish/LNA and any DC-short RF load. Leave the antenna port open, or use a suitable DC-safe antenna or DC-blocked termination. Some RTL-SDR models have an always-on bias tee; software OFF does not remove that voltage. Close all SDR programs. Connect exactly one RTL-SDR. No RSP1B tests yet.')
         warning.setWordWrap(True); layout.addWidget(warning)
         self.driver_label=QLabel(str(self.driver/'drivers'/'rtlsdr.dll')); self.driver_label.setWordWrap(True); layout.addWidget(self.driver_label)
         self.pick=QPushButton('Choose trusted original application folder'); self.pick.clicked.connect(self.choose_driver); layout.addWidget(self.pick)

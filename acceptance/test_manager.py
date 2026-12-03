@@ -67,7 +67,8 @@ class Manager(QWidget):
     def update_case(self,key,state,log):
         self.states[key].setText(state.title()); self.states[key].setStyleSheet({'passed':'color: #198754','failed':'color: #dc3545'}.get(state,''))
         self.log.appendPlainText(f'{CASES[key][0]}: {state}\n{log}')
-        if state not in ('running','canceled'): self.progress.setValue(self.progress.value()+1)
+        if state in ('passed','failed'): self.progress.setValue(self.progress.value()+1)
+        self.progress.setFormat('%v / %m executed')
     def done(self,code,report):
         self.status.setText(('Passed' if code==0 else 'Canceled' if code==130 else 'Failed')+' — '+report)
         self.log.appendPlainText(report)

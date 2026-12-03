@@ -22,7 +22,7 @@ from .observations import ObservationStore, utc_stamp
 from .recovery import preserve_checkpoint
 from .receiver_events import is_current_event
 from .reconnect import retry_delay
-from .processing import Integrator, describe_peaks, process
+from .processing import Integrator, describe_peaks, process, calibration_key
 from .sdr import RtlSdrThread, SimulatorThread
 from .settings_dialog import SettingsDialog
 from .skydome import SkyDome
@@ -99,6 +99,7 @@ class MainWindow(QMainWindow):
         self._rx_end_unexpected = False
         self._receiver_stop_in_progress = False
         self._reconnect_attempts = 0
+        self._retry_serial = None
         self._retry_active = False
         self._reconnect_timer = QTimer(self)
         self._reconnect_timer.setSingleShot(True)
@@ -149,6 +150,10 @@ class MainWindow(QMainWindow):
 
         self._build_toolbar()
         self.statusBar().showMessage("Ready")
+        self.save_indicator = QLabel("Last saved: not yet")
+        self.save_indicator.setTextFormat(Qt.TextFormat.PlainText)
+        self.statusBar().addPermanentWidget(self.save_indicator)
+        self._restore_last_save()
 
         # ---- timers
         self.clock = QTimer(self)
@@ -311,25 +316,54 @@ class MainWindow(QMainWindow):
                                 "New acquisition is disabled until this is resolved.")
             self._recovery_blocked = True
 
+    def _restore_last_save(self):
+        """Display an existing valid saved observation without changing it."""
+        try:
+            recent = sorted(self.observations.root.glob("observation_*.npz"), reverse=True)[:20]
+            if recent:
+                self.save_indicator.setText("Last saved: not verified")
+            for path in recent:
+                try:
+                    _, metadata = ObservationStore.read(path)
+                except Exception:
+                    # A corrupt historical file must not prevent application startup.
+                    continue
+                self.last_save = (metadata["saved_utc"], str(path))
+                self.save_indicator.setText("Last saved: " + self.last_save[0][11:19] + " UTC")
+                self.save_indicator.setToolTip(str(path))
+                break
+        except OSError:
+            self.save_indicator.setText("Last saved: not verified")
+
     def _save_segment(self, reason):
         if self.integ.avg is None:
             return True
         try:
+            self._record_save_view()
             path = self.observations.save(self.cfg, self.integ, self.segment_pointing,
                                           reason, self.segment_started_utc)
             self.last_save = (utc_stamp(), str(path))
+            if hasattr(self, "save_indicator"):
+                self.save_indicator.setText("Last saved: " + self.last_save[0][11:19] + " UTC")
+                self.save_indicator.setToolTip(str(path))
             self.last_save_error = None
             try:
                 self.observations.clear_checkpoint()
             except OSError as exc:
                 # The observation is already durable; warn separately about the checkpoint.
                 self.last_save_error = f"Checkpoint cleanup failed: {exc}"
+                if hasattr(self, "save_indicator"):
+                    self.save_indicator.setText("Saved — checkpoint warning")
+                    self.save_indicator.setToolTip(str(path) + "\n" + self.last_save_error)
                 self.statusBar().showMessage(f"Observation saved at {path}; {self.last_save_error}", 15000)
                 return True
             self.statusBar().showMessage(f"Observation saved: {path}", 7000)
             return True
         except Exception as exc:
             self.last_save_error = str(exc)
+            if hasattr(self, "save_indicator"):
+                self.save_indicator.setText("Save failed — data retained")
+                self.save_indicator.setToolTip(str(exc))
             QMessageBox.critical(self, APP_NAME, "Could not save the observation. Averaging will NOT be reset.\n"
                                  f"{type(exc).__name__}: {exc}")
             return False
@@ -348,11 +382,31 @@ class MainWindow(QMainWindow):
         if self.integ.avg is None or self.integ.n == self._last_checkpoint_count:
             return
         try:
+            self._record_save_view()
             self.observations.save(self.cfg, self.integ, self.segment_pointing,
                                    "periodic_checkpoint", self.segment_started_utc, checkpoint=True)
             self._last_checkpoint_count = self.integ.n
         except Exception as exc:
             self.statusBar().showMessage(f"WARNING: Recovery checkpoint failed: {exc}", 12000)
+
+    def _record_save_view(self):
+        # Recompute the view from the exact saved average; do not assert what
+        # was displayed at every point of the segment. Raw saving is independent.
+        try:
+            f, v = self._axes()
+            corr = self.state.get("corr", 0.0)
+            res = process(self.cfg, self.integ, f, v, self.integ.background_valid(self._bg_key()), corr)
+            self.integ.save_view = dict(effective_mode=res["mode"],
+                                        background_applied=res.get("background_applied", False),
+                                        fallback=bool(res.get("fallback")),
+                                        baseline_failed=bool(res.get("baseline_failed")),
+                                        baseline_diagnostics=res.get("baseline_diagnostics"),
+                                        peak_noise_supported=res.get("peak_noise_supported"),
+                                        velocity_correction_kms=float(corr),
+                                        note="View recomputed at save; raw PSD unchanged")
+        except Exception as exc:
+            self.integ.save_view = dict(effective_mode=None, background_applied=None,
+                                        warning="View could not be recomputed: " + str(exc))
 
     # ------------------------------------------------------------- receiver
     def _rx_cfg(self):
@@ -403,6 +457,7 @@ class MainWindow(QMainWindow):
     def start_rx(self, retry=False):
         if not retry:
             self._cancel_reconnect()
+            self._retry_serial = None
         if getattr(self, "_recovery_blocked", False):
             return False
         if self.rx is not None:
@@ -411,6 +466,7 @@ class MainWindow(QMainWindow):
         if not self._reset_segment("receiver_restart"):
             return False
         self.rx_error = ""
+        self.integ.receiver_diagnostics = {}
         self._rx_ended_reason = None
         self._rx_end_unexpected = False
         self._rx_generation += 1
@@ -418,13 +474,14 @@ class MainWindow(QMainWindow):
         if self.cfg["source"] == "simulator":
             self.rx = SimulatorThread(self._rx_cfg(), self._pointing, self)
         else:
-            self.rx = RtlSdrThread(self._rx_cfg(), self)
+            self.rx = RtlSdrThread(dict(self._rx_cfg(), expected_usb_serial=self._retry_serial if retry else None), self)
         # Queued signals already in Qt's event loop may fire after stop/wait.
         # Each callback must verify the worker's generation before mutating state.
         for signal, handler in (
             (self.rx.spectrum, self.on_spectrum),
             (self.rx.status, self.on_status),
             (self.rx.opened, self.on_opened),
+            (self.rx.diagnostics, self.on_receiver_diagnostics),
             (self.rx.acquisitionEnded, self.on_acquisition_ended),
             (self.rx.bgProgress, self.on_bg_progress),
             (self.rx.bgDone, self.on_bg_done),
@@ -439,7 +496,7 @@ class MainWindow(QMainWindow):
         self.act_rx.setText("■ Stop")
         return True
 
-    def stop_rx(self):
+    def stop_rx(self, reason="receiver_stop"):
         # An operator stop or settings change must cancel all queued retries.
         self._cancel_reconnect()
         if self.rx is not None:
@@ -459,7 +516,7 @@ class MainWindow(QMainWindow):
             self._rx_end_unexpected = False
         self.act_rx.setChecked(False)
         self.act_rx.setText("▶ Start")
-        if not self._save_segment("receiver_stop"):
+        if not self._save_segment(reason):
             return False
         self.integ.reset()
         self.segment_started_utc = utc_stamp()
@@ -546,6 +603,11 @@ class MainWindow(QMainWindow):
             self.rx_error = ""
             self.statusBar().showMessage(msg)
 
+    def on_receiver_diagnostics(self, diagnostics):
+        self.integ.receiver_diagnostics = dict(diagnostics)
+        self._retry_serial = diagnostics.get("usb_serial")
+        self.dirty = True
+
     def on_opened(self, desc):
         self.device_desc = desc
 
@@ -571,10 +633,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Previous average saved; new average started", 4000)
 
     def _bg_key(self):
-        return (str(self.cfg["source"]), int(self.cfg.get("device_index", 0)),
-                float(self.cfg["center_mhz"]), int(self.cfg["nfft"]),
-                float(self.cfg["sample_rate"]), str(self.cfg.get("gain", "auto")),
-                int(self.cfg.get("ppm", 0)), bool(self.cfg.get("bias_tee", False)))
+        return calibration_key(self.cfg, self.integ.receiver_diagnostics)
 
     def capture_background(self):
         try:
@@ -698,7 +757,7 @@ class MainWindow(QMainWindow):
                 restart_receiver = self.rx is not None
             if restart_receiver:
                 # Stop and invalidate old queued signals before applying new settings.
-                if not self.stop_rx():
+                if not self.stop_rx("storage_change" if storage_changed and not acquisition_changed else "settings_change"):
                     return
             elif (acquisition_changed or storage_changed) and not self._reset_segment("settings_change"):
                 return
@@ -846,7 +905,8 @@ class MainWindow(QMainWindow):
         elif res and res.get("baseline_failed"):
             title += "   [baseline invalid – displaying raw spectrum; peaks disabled]"
         elif res and res.get("fallback"):
-            title += "   [no background yet – press ★ Auto background]"
+            title += ("   [background incompatible – capture matching calibration]"
+                      if self.integ.background is not None else "   [no background yet – capture background]")
         if res and res.get("spikes"):
             title += f"   ({len(res['spikes'])} interference spike{'s' if len(res['spikes']) != 1 else ''} removed)"
         self.spec.display(res, self.state.get("corr", 0.0), title,

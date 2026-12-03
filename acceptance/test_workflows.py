@@ -143,6 +143,8 @@ def test_start_stop_three_times(station):
     for i in range(3):
         start(w); stop(w)
         assert len(rows(root/'obs'))==i+1
+        assert w.save_indicator.text().startswith('Last saved:')
+        assert w.save_indicator.toolTip().endswith('.npz')
     assert w.close()
     assert len(rows(root/'obs'))==3
     assert not msg,msg
@@ -155,6 +157,7 @@ def test_live_settings(station,key,value):
     settings(w,**{key:value})
     saved=rows(root/'obs')
     assert len(saved)==1 and saved[0]['settings'][key]==old
+    assert saved[0]['reason']=='settings_change'
     acquire(w); stop(w)
     saved=rows(root/'obs')
     assert len(saved)==2 and saved[1]['settings'][key]==value
@@ -168,6 +171,7 @@ def test_storage_switch_while_receiving(station):
     settings(w,observation_dir=str(dest))
     assert w.observations.root.resolve()==dest.resolve()
     assert len(rows(root/'obs'))==1
+    assert rows(root/'obs')[0]['reason']=='storage_change'
     assert not rows(dest)
     acquire(w); stop(w)
     assert len(rows(root/'obs'))==1 and len(rows(dest))==1
@@ -185,11 +189,16 @@ def test_background_capture_reject_restore_restart(station):
     settings(w,gain=40.2); acquire(w)
     assert not w.integ.background_valid(w._bg_key())
     settings(w,gain=36.4); acquire(w)
+    rejected=rows(root/'obs')[-1]['processing_provenance']['background_calibration']
+    assert rejected['available'] and not rejected['compatible_at_save']
+    assert rejected['applied_in_recomputed_save_view'] is False
+    assert 'gain' in rejected['mismatched_identity_fields']
     assert w.integ.background_valid(w._bg_key())
     assert w.integ.background_calibration_id==cid
     stop(w); assert w.close()
     for timer in (w.clock,w.redraw,w.recovery_timer,w.facts): timer.stop()
     w2=create()
+    assert w2.last_save and w2.save_indicator.toolTip().endswith('.npz')
     assert w2.integ.background_valid(w2._bg_key())
     assert w2.integ.background_calibration_id==cid
     start(w2); w2.clear_background(); w2.auto_background()

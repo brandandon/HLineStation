@@ -15,9 +15,18 @@ from . import astro
 from .paths import user_dir
 
 
+def calibration_key(cfg, receiver_diagnostics=None):
+    key = (str(cfg.get("source")), int(cfg.get("device_index", 0)),
+           float(cfg["center_mhz"]), int(cfg["nfft"]), float(cfg["sample_rate"]),
+           str(cfg.get("gain", "auto")), int(cfg.get("ppm", 0)), bool(cfg.get("bias_tee", False)))
+    serial = (receiver_diagnostics or {}).get("usb_serial")
+    return key + (serial,) if key[0] == "rtlsdr" and serial else key
+
+
 class Integrator:
     def __init__(self):
         self.reset()
+        self.receiver_diagnostics = {}
         self.background = None
         self.background_key = None
         self.background_calibration_id = None
@@ -26,6 +35,7 @@ class Integrator:
     # ------------------------------------------------------------ averaging
     def reset(self):
         self.avg = None
+        self.save_view = None
         self.t_total = 0.0
         self.n = 0
         self._weight_square_sum = 0.0
@@ -357,11 +367,8 @@ def process(cfg, integ: Integrator, f_mhz: np.ndarray, v_lsr: np.ndarray, bg_ok:
         if mode in ("baseline", "background+baseline"):
             win = float(cfg.get("line_window_kms", 160))
             mask = np.abs(v_rx) > win
-            if mask.sum() < 20:  # not enough baseline; use the outer 20% of band
-                q = len(v) // 10
-                mask = np.zeros(len(v), bool)
-                mask[:q] = True
-                mask[-q:] = True
+            if np.count_nonzero(v_rx < -win) < 12 or np.count_nonzero(v_rx > win) < 12:
+                return _raw_fallback(integ.avg, v_lsr, {"reason": "insufficient_two_sided_coverage"})
             order = int(cfg.get("baseline_order", 3))
             x = np.linspace(-1, 1, len(v))
             # Fit log(power): all candidate model baselines are strictly
@@ -376,10 +383,12 @@ def process(cfg, integ: Integrator, f_mhz: np.ndarray, v_lsr: np.ndarray, bg_ok:
                 fallback = True
                 baseline_failed = True
                 mode = "raw"
-                y = 10 * np.log10(np.maximum(y, 1e-30))
-                ylabel = "Power (dB, relative) — baseline unavailable"
+                return _raw_fallback(integ.avg, v_lsr, fit_diagnostics)
         else:
-            y = y / np.median(y)
+            median = float(np.median(y))
+            if not np.isfinite(median) or median <= 0:
+                return _raw_fallback(integ.avg, v_lsr, {"reason": "invalid_background_normalization"})
+            y = y / median
         if mode != "raw":
             y = (y - 1.0) * 100.0
             ylabel = "Signal above background (%)"
@@ -397,12 +406,25 @@ def process(cfg, integ: Integrator, f_mhz: np.ndarray, v_lsr: np.ndarray, bg_ok:
         noise = float(1.4826 * np.median(np.abs(r)))  # robust: ignores interference spikes
     else:
         noise = float(np.std(np.diff(y)) / math.sqrt(2))
-    peaks = find_peaks(v, y, noise, cfg) if cfg.get("show_peaks", True) and mode not in ("raw", "sdr") else []
+    noise_supported = np.count_nonzero(v_rx < -win) >= 12 and np.count_nonzero(v_rx > win) >= 12
+    peaks = (find_peaks(v, y, noise, cfg) if cfg.get("show_peaks", True)
+             and mode not in ("raw", "sdr") and noise_supported else [])
 
     # sort ascending velocity for plotting
     order = np.argsort(v)
     return dict(v=v[order], y=y[order], ylabel=ylabel, noise=noise, peaks=peaks,
-                mode=mode, fallback=fallback, baseline_failed=baseline_failed, spikes=spikes)
+                mode=mode, fallback=fallback, baseline_failed=baseline_failed, spikes=spikes,
+                background_applied=mode.startswith("background"),
+                baseline_diagnostics=locals().get("fit_diagnostics"),
+                peak_noise_supported=bool(noise_supported))
+
+
+def _raw_fallback(power, velocity, diagnostics):
+    order = np.argsort(velocity)
+    return dict(v=velocity[order], y=10 * np.log10(np.maximum(power[order], 1e-30)),
+                ylabel="Raw averaged power (dB) — correction unavailable", noise=0.0,
+                peaks=[], mode="raw", fallback=True, baseline_failed=True, spikes=[],
+                background_applied=False, baseline_diagnostics=diagnostics, peak_noise_supported=False)
 
 
 def _positive_baseline(x, y, mask, requested_order):
@@ -440,12 +462,16 @@ def _positive_baseline(x, y, mask, requested_order):
                     coef = np.polyfit(x[points], logy[points], order)
                     fitted = np.polyval(coef, x)
             except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                fitted = None
                 break
             residual = logy - fitted
             med = float(np.median(residual[points]))
             sigma = max(1.4826 * float(np.median(np.abs(residual[points] - med))), 1e-5)
             new_points = mask & (np.abs(residual - med) < max(3 * sigma, 0.025))
-            if np.count_nonzero(new_points) < max(30, 5 * (order + 1)):
+            if (np.count_nonzero(new_points) < max(30, 5 * (order + 1))
+                    or np.count_nonzero(new_points[:n//2]) < 12
+                    or np.count_nonzero(new_points[n//2:]) < 12):
+                fitted = None
                 break
             if np.array_equal(new_points, points):
                 break
@@ -503,7 +529,7 @@ def _width_kms(v, ys, i):
 
 
 def find_peaks(v, y, noise, cfg, max_peaks=4, min_sep=18.0, min_width=8.0):
-    if noise <= 0 or len(y) < 10:
+    if not np.isfinite(noise) or noise <= 0 or len(y) < 10:
         return []
     thr = float(cfg.get("peak_sigma", 5.0)) * noise
     win = float(cfg.get("line_window_kms", 160))
@@ -513,7 +539,16 @@ def find_peaks(v, y, noise, cfg, max_peaks=4, min_sep=18.0, min_width=8.0):
     for i in range(2, len(ys) - 2):
         if ys[i] > thr and ys[i] >= ys[i - 1] and ys[i] >= ys[i + 1] and ys[i] >= ys[i - 2] and ys[i] >= ys[i + 2]:
             # hydrogen lines are broad; narrow spikes are radio interference
-            if abs(v[i]) < win + 20 and _width_kms(v, y, i) >= min_width:
+            # Demand local prominence on both sides, not just elevation
+            # above zero: broad continuum curvature alone is not a line.
+            reach = max(2, round(60.0 / dv))
+            left = ys[max(0, i-reach):i]
+            right = ys[i+1:min(len(ys), i+reach+1)]
+            if not len(left) or not len(right):
+                continue
+            prominence = ys[i] - max(float(left.min()), float(right.min()))
+            if (abs(v[i]) < win + 20 and prominence >= thr
+                    and _width_kms(v, y, i) >= min_width):
                 cand.append((ys[i], v[i]))
     cand.sort(reverse=True)
     out = []
