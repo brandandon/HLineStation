@@ -31,7 +31,7 @@ jobs:
           python -m pip install numpy pytest
 
       - name: Run tests
-        run: python -m pytest -q
+        run: python -m pytest -q tests
 
   qt-lifecycle:
     name: Mandatory Qt lifecycle - ${{ matrix.os }}
@@ -62,3 +62,35 @@ jobs:
         run: python -c "import PySide6, pyqtgraph, ephem, erfa; from hline.app import MainWindow; print('Qt application imports OK')"
       - name: Run mandatory Qt regression tests
         run: python -m pytest -q tests/test_patch04_qt.py tests/test_patch05_qt.py
+
+  acceptance:
+    name: Simulator acceptance - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install Linux Qt libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libopengl0 libxkbcommon-x11-0
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pytest
+      - name: Run isolated simulator workflows
+        run: python acceptance/run_acceptance.py --output AcceptanceReports
+      - name: Export report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-${{ matrix.os }}
+          path: AcceptanceReports/*.zip
+          if-no-files-found: warn
