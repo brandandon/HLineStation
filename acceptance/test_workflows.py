@@ -238,3 +238,28 @@ def test_checkpoint_recovery_on_startup(station):
     assert not w2.observations.checkpoint.exists()
     assert not getattr(w2,'_recovery_blocked',False)
     assert any('checkpoint' in m.lower() for m in msg)
+
+
+def test_actual_process_crash(station):
+    import subprocess
+    create,msg,root=station
+    (root/'.hls-crash-sandbox').write_text('disposable simulator test', encoding='utf-8')
+    worker=Path(__file__).with_name('crash_worker.py')
+    result=subprocess.run([sys.executable,str(worker),str(root)],
+                          capture_output=True,text=True,timeout=35)
+    assert result.returncode==73,(result.stdout,result.stderr)
+    checkpoint=root/'obs'/'recovery_checkpoint.npz'
+    original=checkpoint.read_bytes()
+    _,meta=ObservationStore.read(checkpoint)
+    assert meta['spectrum_count']>=12
+    assert not list((root/'obs').glob('observation_*.npz'))
+    w=create()
+    recovered=list((root/'obs').glob('recovered_*.npz'))
+    assert len(recovered)==1 and recovered[0].read_bytes()==original
+    assert recovered[0].with_suffix('.recovery.json').is_file()
+    assert not checkpoint.exists()
+    assert not getattr(w,'_recovery_blocked',False)
+    assert any('checkpoint' in m.lower() for m in msg)
+    start(w); stop(w)
+    assert len(rows(root/'obs'))==1
+    assert recovered[0].read_bytes()==original
