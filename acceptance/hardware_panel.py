@@ -82,10 +82,10 @@ class HardwarePanel(QWidget):
         while b'\n' in self.buffer:
             line,self.buffer=self.buffer.split(b'\n',1); text=line.decode('utf-8',errors='replace').strip()
             if text.startswith('HLS_EVENT '):
-                try: self.event(json.loads(text[10:]))
+                try: self.handle_worker_event(json.loads(text[10:]))
                 except (ValueError,KeyError): self.log.appendPlainText(text)
             else: self.log.appendPlainText(text)
-    def event(self,e):
+    def handle_worker_event(self,e):
         kind=e['kind']
         if kind=='case':
             self.states[e['key']].setText(e['status'].title()); self.log.appendPlainText(GROUPS[e['key']]+': '+e['status'])

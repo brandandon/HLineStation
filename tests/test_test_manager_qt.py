@@ -30,6 +30,12 @@ def test_hardware_tab_defaults_and_approval_gate(tmp_path,monkeypatch):
     qt=QApplication.instance() or QApplication([])
     w=Manager(); h=w.hardware; h.output=tmp_path
     assert w.tabs.count()==2
+    # QWidget.event must remain Qt's native event dispatcher.
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QWidget
+    assert "event" not in type(h).__dict__
+    QApplication.sendEvent(h, QEvent(QEvent.Type.User))
+    w.show(); qt.processEvents()
     assert not h.approve.isChecked()
     assert not h.checks['reconnect'].isChecked()
     assert not h.checks['cancel_retry'].isChecked()
@@ -38,6 +44,6 @@ def test_hardware_tab_defaults_and_approval_gate(tmp_path,monkeypatch):
     h.start(); assert messages and h.process is None
     h.lock(True); assert not w.tabs.isTabEnabled(0)
     h.lock(False); assert w.tabs.isTabEnabled(0)
-    h.event({'kind':'prompt','key':'replug_cancel','text':'Test prompt','acknowledge':True})
+    h.handle_worker_event({'kind':'prompt','key':'replug_cancel','text':'Test prompt','acknowledge':True})
     assert h.ack.isEnabled()
     w.close(); qt.processEvents()
