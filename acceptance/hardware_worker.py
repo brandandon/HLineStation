@@ -132,11 +132,26 @@ def run(root, driver_root, groups):
         description=w.device_desc
         diagnostics=dict(w.integ.receiver_diagnostics)
         assert diagnostics.get('driver_center_hz')==diagnostics.get('requested_center_hz')==1420405750
+        assert diagnostics.get('initialization_sequence')=='center_rate_center'
+        assert diagnostics.get('driver_sample_rate_hz')==diagnostics.get('requested_sample_rate_hz')==2400000
+        assert diagnostics.get('sample_rate_readback_matches') is True
+        assert all(diagnostics.get(key)==0 for key in (
+            'direct_sampling_after_initial_center','direct_sampling_after_sample_rate','direct_sampling_mode'))
         stop(); assert len(rows())==n+1
         for _ in range(2): start(); stop()
-        assert len(rows())==n+3
-        return dict(device=description,receiver_diagnostics=diagnostics,wall_seconds=elapsed,acquired_seconds=acquired,
-                    acquired_to_wall_ratio=acquired/elapsed, saved_segments=3)
+        saved = rows()[n:]
+        assert len(saved)==3
+        cycle_diagnostics = [m['receiver_diagnostics'] for m in saved]
+        for d in cycle_diagnostics:
+            assert d.get('initialization_sequence')=='center_rate_center'
+            assert d.get('driver_center_hz')==d.get('requested_center_hz')==1420405750
+            assert d.get('driver_sample_rate_hz')==d.get('requested_sample_rate_hz')==2400000
+            assert d.get('sample_rate_readback_matches') is True
+            assert all(d.get(key)==0 for key in (
+                'direct_sampling_after_initial_center','direct_sampling_after_sample_rate','direct_sampling_mode'))
+        return dict(device=description,receiver_diagnostics=diagnostics,cycle_diagnostics=cycle_diagnostics,
+                    wall_seconds=elapsed,acquired_seconds=acquired,acquired_to_wall_ratio=acquired/elapsed,
+                    saved_segments=3)
     def live_settings():
         n=len(rows()); start()
         changes=[('gain',40.2),('nfft',4096),('sample_rate',2048000.0),('center_mhz',1420.5)]

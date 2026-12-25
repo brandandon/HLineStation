@@ -52,6 +52,9 @@ def _load():
     L.rtlsdr_open.argtypes = [ctypes.POINTER(p), ctypes.c_uint32]
     L.rtlsdr_close.argtypes = [p]
     L.rtlsdr_set_sample_rate.argtypes = [p, ctypes.c_uint32]
+    if hasattr(L, "rtlsdr_get_sample_rate"):
+        L.rtlsdr_get_sample_rate.argtypes = [p]
+        L.rtlsdr_get_sample_rate.restype = ctypes.c_uint32
     L.rtlsdr_set_center_freq.argtypes = [p, ctypes.c_uint32]
     L.rtlsdr_get_center_freq.restype = ctypes.c_uint32
     L.rtlsdr_get_center_freq.argtypes = [p]
@@ -94,6 +97,8 @@ class RtlSdr:
         r = L.rtlsdr_open(ctypes.byref(self.dev), index)
         if r < 0:
             raise IOError("Could not open RTL-SDR #%d (error %d)" % (index, r))
+        if not self.dev:
+            raise IOError("RTL-SDR open returned no device handle")
         self.tuner = TUNERS.get(L.rtlsdr_get_tuner_type(self.dev), "?")
 
     def usb_serial(self):
@@ -106,23 +111,76 @@ class RtlSdr:
             return None
         return serial.value.decode("utf-8", errors="replace").strip() or None
 
-    def tuning_diagnostics(self, requested_hz):
-        """Read driver-reported state, not an independent RF or PLL measurement."""
-        actual = int(self.L.rtlsdr_get_center_freq(self.dev))
+    def _direct_sampling(self):
         getter = getattr(self.L, "rtlsdr_get_direct_sampling", None)
-        direct = int(getter(self.dev)) if getter is not None else None
-        direct = direct if direct in (0, 1, 2) else None
-        return {"usb_serial": self.usb_serial(), "tuner": self.tuner,
+        if getter is None:
+            return None
+        direct = int(getter(self.dev))
+        if direct not in (0, 1, 2):
+            raise IOError("RTL-SDR direct-sampling readback invalid (%d)" % direct)
+        return direct
+
+    def _check_direct_sampling(self, requested_hz, stage):
+        direct = self._direct_sampling()
+        if requested_hz >= 30e6 and direct in (1, 2):
+            raise IOError("RTL-SDR reports direct sampling at a tuner-band frequency (%s)" % stage)
+        return direct
+
+    def tuning_diagnostics(self, requested_hz, requested_rate=None):
+        """Driver-reported state only; no independent RF or PLL measurement."""
+        actual = int(self.L.rtlsdr_get_center_freq(self.dev))
+        direct = self._direct_sampling()
+        diag = {"usb_serial": self.usb_serial(), "tuner": self.tuner,
                 "requested_center_hz": int(round(requested_hz)), "driver_center_hz": actual,
                 "direct_sampling_mode": direct, "rf_frequency_verified": False,
                 "pll_lock_verified": False, "serial_uniqueness_verified": False}
+        if requested_rate is not None:
+            getter = getattr(self.L, "rtlsdr_get_sample_rate", None)
+            diag.update(requested_sample_rate_hz=int(requested_rate),
+                        driver_sample_rate_hz=int(getter(self.dev)) if getter is not None else None)
+            diag["sample_rate_readback_matches"] = (
+                None if diag["driver_sample_rate_hz"] is None else
+                diag["driver_sample_rate_hz"] == diag["requested_sample_rate_hz"])
+        return diag
 
-    def verify_tuning(self, requested_hz):
-        diag = self.tuning_diagnostics(requested_hz)
+    def verify_tuning(self, requested_hz, requested_rate=None):
+        diag = self.tuning_diagnostics(requested_hz, requested_rate)
         if diag["driver_center_hz"] != diag["requested_center_hz"]:
             raise IOError("RTL-SDR driver center-frequency readback differs from request")
         if requested_hz >= 30e6 and diag["direct_sampling_mode"] in (1, 2):
             raise IOError("RTL-SDR reports direct sampling at a tuner-band frequency")
+        if diag.get("sample_rate_readback_matches") is False:
+            raise IOError("RTL-SDR driver sample-rate readback differs from request")
+        return diag
+
+    def initialize(self, center_hz, rate, ppm, gain):
+        """Tune before setting sample rate to avoid a transient direct-sampling switch.
+
+        With the tested Windows driver, the center is initially zero; setting rate
+        first can trigger its automatic HF direct-sampling mode. Use the empirically
+        tested center/rate/center sequence, then retain normal PPM and gain setup.
+        No software bias-tee action or unrequested direct-sampling command here.
+        """
+        def step(label, operation, *args):
+            try:
+                return operation(*args)
+            except Exception as exc:
+                raise IOError("RTL-SDR initialization (%s): %s" % (label, exc)) from exc
+
+        step("initial center", self.set_center_freq, center_hz)
+        direct_initial = step("initial center readback", self._check_direct_sampling,
+                              center_hz, "initial center")
+        step("sample rate", self.set_sample_rate, rate)
+        direct_rate = step("sample rate readback", self._check_direct_sampling,
+                           center_hz, "after sample rate")
+        step("reapply center", self.set_center_freq, center_hz)
+        step("frequency correction", self.set_ppm, ppm)
+        applied_gain = step("gain", self.set_gain, gain)
+        diag = step("final tuning readback", self.verify_tuning, center_hz, rate)
+        diag.update(initialization_sequence="center_rate_center",
+                    direct_sampling_after_initial_center=direct_initial,
+                    direct_sampling_after_sample_rate=direct_rate,
+                    applied_gain=applied_gain)
         return diag
 
     def _chk(self, r, what):
@@ -143,23 +201,29 @@ class RtlSdr:
 
     def gains(self):
         n = self.L.rtlsdr_get_tuner_gains(self.dev, None)
-        if n <= 0:
+        self._chk(n, "Get tuner gain count")
+        if n == 0:
             return []
+        if n > 1024:
+            raise IOError("Unreasonable RTL-SDR gain list size")
         arr = (ctypes.c_int * n)()
-        self.L.rtlsdr_get_tuner_gains(self.dev, arr)
+        count = self.L.rtlsdr_get_tuner_gains(self.dev, arr)
+        self._chk(count, "Get tuner gains")
+        if count != n:
+            raise IOError("RTL-SDR tuner gain count changed")
         return [g / 10.0 for g in arr]
 
     def set_gain(self, gain):
         if str(gain).lower() == "auto":
-            self.L.rtlsdr_set_tuner_gain_mode(self.dev, 0)
+            self._chk(self.L.rtlsdr_set_tuner_gain_mode(self.dev, 0), "Set automatic gain mode")
             return "auto"
-        self.L.rtlsdr_set_tuner_gain_mode(self.dev, 1)
+        self._chk(self.L.rtlsdr_set_tuner_gain_mode(self.dev, 1), "Set manual gain mode")
         g = float(gain)
         gs = self.gains()
         if gs:
             g = min(gs, key=lambda x: abs(x - g))
         self._chk(self.L.rtlsdr_set_tuner_gain(self.dev, int(round(g * 10))), "Set gain")
-        self.L.rtlsdr_set_agc_mode(self.dev, 0)
+        self._chk(self.L.rtlsdr_set_agc_mode(self.dev, 0), "Disable digital AGC")
         return g
 
     def set_bias_tee(self, on):
@@ -168,18 +232,23 @@ class RtlSdr:
         self._chk(self.L.rtlsdr_set_bias_tee(self.dev, 1 if on else 0), "Bias-tee")
 
     def reset_buffer(self):
-        self.L.rtlsdr_reset_buffer(self.dev)
+        self._chk(self.L.rtlsdr_reset_buffer(self.dev), "Reset sample buffer")
 
     def read_samples(self, n):
         nbytes = int(n) * 2
         buf = (ctypes.c_ubyte * nbytes)()
         got = ctypes.c_int(0)
         self._chk(self.L.rtlsdr_read_sync(self.dev, buf, nbytes, ctypes.byref(got)), "Read samples")
+        if got.value < 0 or got.value > nbytes or got.value % 2:
+            raise IOError("RTL-SDR returned an invalid IQ byte count (%d)" % got.value)
+        if got.value == 0:
+            raise IOError("RTL-SDR returned no sample data")
         a = np.frombuffer(buf, dtype=np.uint8, count=got.value).astype(np.float32)
         a = (a - 127.4) / 128.0
         return a[0::2] + 1j * a[1::2]
 
     def close(self):
         if self.dev:
-            self.L.rtlsdr_close(self.dev)
-            self.dev = ctypes.c_void_p()
+            dev = self.dev
+            self.dev = ctypes.c_void_p()  # never attempt a second close on this handle
+            self._chk(self.L.rtlsdr_close(dev), "Close receiver")

@@ -73,12 +73,9 @@ class RtlSdrThread(ReceiverThread):
             expected_serial = c.get("expected_usb_serial")
             if expected_serial and sdr.usb_serial() != expected_serial:
                 raise IOError("RTL-SDR serial does not match interrupted receiver; automatic retry refused")
-            sdr.set_sample_rate(rate)
-            sdr.set_center_freq(float(c["center_mhz"]) * 1e6)
-            sdr.set_ppm(int(c.get("ppm", 0)))
-            g = sdr.set_gain(c.get("gain", "auto"))
-            diag = sdr.verify_tuning(float(c["center_mhz"]) * 1e6)
-            diag["applied_gain"] = g
+            center_hz = float(c["center_mhz"]) * 1e6
+            diag = sdr.initialize(center_hz, rate, int(c.get("ppm", 0)), c.get("gain", "auto"))
+            g = diag["applied_gain"]
             self.diagnostics.emit(diag)
             print("RTL-SDR tuning diagnostics:", diag, flush=True)
             bias = ""
@@ -90,16 +87,17 @@ class RtlSdrThread(ReceiverThread):
                     self.status.emit("Could not switch on the bias-tee (%s). The Discovery Dish feed "
                                      "needs power from the bias-tee or an external injector." % e, True)
             gtxt = "auto" if g == "auto" else "%.1f dB" % g
-            self.opened.emit("%s (%s tuner) – gain %s%s" % (sdr.name, sdr.tuner, gtxt, bias))
-            self.status.emit("Receiving", False)
             window = np.hanning(nfft).astype(np.float32)
             # ~0.1 s of data per block whatever the FFT size (2^18 samples at 2.4 MS/s)
             block = max(nfft * max(16, int(c.get("ffts_per_block", 128))), 262144 // nfft * nfft)
             sdr.reset_buffer()
-            sdr.read_samples(block)  # discard settling data
+            settling = sdr.read_samples(block)  # discard settling data
             if not self._running:
                 return
-            center_hz = float(c["center_mhz"]) * 1e6
+            if len(settling) < nfft:
+                raise IOError("RTL-SDR startup returned insufficient settling samples")
+            self.opened.emit("%s (%s tuner) – gain %s%s" % (sdr.name, sdr.tuner, gtxt, bias))
+            self.status.emit("Receiving", False)
             while self._running:
                 if self._bg_req is not None:
                     offset, secs = self._bg_req
@@ -109,7 +107,7 @@ class RtlSdrThread(ReceiverThread):
                     try:
                         for side_i, sign in enumerate((+1, -1)):
                             sdr.set_center_freq(center_hz + sign * offset * 1e6)
-                            sdr.verify_tuning(center_hz + sign * offset * 1e6)
+                            sdr.verify_tuning(center_hz + sign * offset * 1e6, rate)
                             sdr.reset_buffer()
                             sdr.read_samples(block)  # settle after retune
                             for k in range(per_side):
@@ -124,7 +122,7 @@ class RtlSdrThread(ReceiverThread):
                                 self.bgProgress.emit((side_i * per_side + k + 1) / (2 * per_side))
                     finally:
                         sdr.set_center_freq(center_hz)
-                        sdr.verify_tuning(center_hz)
+                        sdr.verify_tuning(center_hz, rate)
                         sdr.reset_buffer()
                         if self._running:
                             sdr.read_samples(block)
@@ -153,8 +151,12 @@ class RtlSdrThread(ReceiverThread):
                     pass
                 try:
                     sdr.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    # Preserve the initial failure, but never silently hide a close error.
+                    if failure is None:
+                        failure = str(exc) or exc.__class__.__name__
+                        self.status.emit("RTL-SDR: " + failure, True)
+                    traceback.print_exc()
             self._running = False
             self.acquisitionEnded.emit(failure or ("operator_stop" if self._stop_requested else "receiver_ended"),
                                        failure is not None or not self._stop_requested)
