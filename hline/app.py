@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox,
                                QLabel, QMainWindow, QMessageBox, QSizePolicy,
                                QSplitter, QToolBar, QVBoxLayout, QWidget)
 
-from . import astro, config
+from . import astro, config, background_capture
 from .config import MODES, beam_width
 from .galaxymap import GalaxyMap
 from .paths import app_dir, snapshot_dir, observation_dir, user_dir
@@ -112,6 +112,8 @@ class MainWindow(QMainWindow):
         self.device_desc = ""
         self.rx_error = ""
         self.bg_progress = None
+        self._pending_bg_key = None
+        self.last_bg_result = None
         self.fact_i = 0
         self.kiosk = False
 
@@ -176,7 +178,6 @@ class MainWindow(QMainWindow):
             sc.activated.connect(fn)
 
         self.tick()
-        self.segment_pointing = self._observation_pointing()
         self._check_recovery()
         legacy_checkpoint = os.path.join(user_dir(), "observations", "recovery_checkpoint.npz")
         if os.path.isfile(legacy_checkpoint) and os.path.abspath(legacy_checkpoint) != os.path.abspath(str(self.observations.checkpoint)):
@@ -278,13 +279,45 @@ class MainWindow(QMainWindow):
             return False
 
     # ------------------------------------------------------ observation safety
-    def _observation_pointing(self):
-        return {"dish_az_deg": float(self.cfg["dish_az"]),
-                "dish_el_deg": float(self.cfg["dish_el"]),
-                "ra_j2000_deg": self.state.get("ra"),
-                "dec_j2000_deg": self.state.get("dec"),
-                "galactic_l_deg": self.state.get("l"),
-                "galactic_b_deg": self.state.get("b")}
+    def _observation_pointing(self, now=None):
+        # Do not combine new settings with the previous UI tick's coordinates.
+        # This is the operator-entered direction, not an encoder measurement.
+        now = astro.utc_now() if now is None else now
+        c = self.cfg
+        jd = astro.julian_date(now)
+        ra, dec = astro.altaz_to_j2000(c["dish_el"], c["dish_az"], jd, c["lat"], c["lon"])
+        ra, dec = float(ra), float(dec)
+        l, b = astro.eq_to_gal(ra, dec)
+        return {"dish_az_deg": float(c["dish_az"]), "dish_el_deg": float(c["dish_el"]),
+                "ra_j2000_deg": ra, "dec_j2000_deg": dec,
+                "galactic_l_deg": float(l), "galactic_b_deg": float(b),
+                "reference_utc": now.isoformat(),
+                "observer_lat_deg": float(c["lat"]), "observer_lon_deg": float(c["lon"]),
+                "lsr_correction_kms_at_reference": float(astro.vlsr_correction(ra, dec, jd, c["lat"], c["lon"]))}
+
+    def _begin_segment(self):
+        # Initialized only when a valid first spectrum is accepted. No
+        # instrument sample timestamp exists; receipt time is approximate.
+        self.segment_started_utc = utc_stamp()
+        self.segment_pointing = {}
+        self._last_checkpoint_count = 0
+
+    def _mark_mixed_pointing(self):
+        if self.integ.avg is None:
+            return
+        change = self._observation_pointing()
+        change["accepted_blocks_before_change"] = self.integ.n
+        self.segment_pointing.setdefault("pointing_changes", []).append(change)
+        self.segment_pointing["mixed_pointing"] = True
+        self.segment_pointing["history_note"] = "Operator change times; queued blocks are not sample-synchronized. No single sky direction applies."
+
+    def _abandon_background(self, reason):
+        if self.bg_progress is not None or self._pending_bg_key is not None:
+            self.last_bg_result = {"complete": False, "reason": reason}
+        self.bg_progress = None
+        self._pending_bg_key = None
+        self.act_autobg.setEnabled(True)
+        self.dirty = True
 
     def _check_recovery(self):
         path = self.observations.checkpoint
@@ -372,9 +405,7 @@ class MainWindow(QMainWindow):
         if not self._save_segment(reason):
             return False
         self.integ.reset()
-        self.segment_started_utc = utc_stamp()
-        self.segment_pointing = self._observation_pointing()
-        self._last_checkpoint_count = 0
+        self._begin_segment()
         self.dirty = True
         return True
 
@@ -394,15 +425,18 @@ class MainWindow(QMainWindow):
         # was displayed at every point of the segment. Raw saving is independent.
         try:
             f, v = self._axes()
-            corr = self.state.get("corr", 0.0)
+            corr = self._view_correction()
             res = process(self.cfg, self.integ, f, v, self.integ.background_valid(self._bg_key()), corr)
             self.integ.save_view = dict(effective_mode=res["mode"],
+                                        mixed_pointing=bool(self.segment_pointing.get("mixed_pointing")),
                                         background_applied=res.get("background_applied", False),
                                         fallback=bool(res.get("fallback")),
                                         baseline_failed=bool(res.get("baseline_failed")),
                                         baseline_diagnostics=res.get("baseline_diagnostics"),
                                         peak_noise_supported=res.get("peak_noise_supported"),
                                         velocity_correction_kms=float(corr),
+                                        velocity_frame="topocentric" if self.segment_pointing.get("mixed_pointing") else "LSR (current pointing approximation)",
+                                        peak_annotations_suppressed=bool(self.segment_pointing.get("mixed_pointing")),
                                         note="View recomputed at save; raw PSD unchanged")
         except Exception as exc:
             self.integ.save_view = dict(effective_mode=None, background_applied=None,
@@ -489,8 +523,7 @@ class MainWindow(QMainWindow):
         ):
             signal.connect(lambda *args, _generation=generation, _handler=handler:
                            self._receiver_event(_generation, _handler, *args))
-        self.bg_progress = None
-        self.act_autobg.setEnabled(True)
+        self._abandon_background("Receiver restarted before calibration completed")
         self.rx.start()
         self.act_rx.setChecked(True)
         self.act_rx.setText("■ Stop")
@@ -516,12 +549,11 @@ class MainWindow(QMainWindow):
             self._rx_end_unexpected = False
         self.act_rx.setChecked(False)
         self.act_rx.setText("▶ Start")
+        self._abandon_background("Receiver stopped before calibration completed")
         if not self._save_segment(reason):
             return False
         self.integ.reset()
-        self.segment_started_utc = utc_stamp()
-        self.segment_pointing = self._observation_pointing()
-        self._last_checkpoint_count = 0
+        self._begin_segment()
         self.dirty = True
         return True
 
@@ -554,13 +586,12 @@ class MainWindow(QMainWindow):
         self._rx_ended_reason = None
         self._rx_end_unexpected = False
         has_observation = self.integ.avg is not None
+        self._abandon_background("Receiver ended before calibration completed")
         if not self._save_segment("receiver_interrupted" if unexpected else "receiver_finished"):
             self.statusBar().showMessage("Receiver stopped; unsaved observation retained for recovery; retry disabled", 0)
             return
         self.integ.reset()
-        self.segment_started_utc = utc_stamp()
-        self.segment_pointing = self._observation_pointing()
-        self._last_checkpoint_count = 0
+        self._begin_segment()
         self.dirty = True
         # Invalidate callbacks still queued from this completed worker.
         self._rx_generation += 1
@@ -585,6 +616,12 @@ class MainWindow(QMainWindow):
         if self.integ.avg is not None and self.integ.avg.shape != p.shape:
             self.statusBar().showMessage("Rejected spectrum: observation FFT shape changed unexpectedly", 12000)
             return
+        if self.integ.avg is None:
+            now = astro.utc_now()
+            self.segment_started_utc = now.isoformat()
+            self.segment_pointing = self._observation_pointing(now)
+            self.segment_pointing.update(mixed_pointing=False, pointing_changes=[],
+                                         reference_method="first accepted spectrum receipt UTC (approximate)")
         self.integ.add(p, dt, float(self.cfg["integration_s"]))
         # A continuously acquiring receiver is considered recovered. An early
         # disconnect still counts towards the bounded retry limit.
@@ -613,20 +650,33 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- actions
     def aim_dish(self, el, az):
-        el = max(0.0, min(90.0, float(el)))
-        az = float(az) % 360.0
-        if abs(el - self.cfg["dish_el"]) < 1e-6 and abs(az - self.cfg["dish_az"]) < 1e-6:
+        el = round(max(0.0, min(90.0, float(el))), 1)
+        az = round(float(az) % 360.0, 1) % 360.0
+        old_el, old_az = self.cfg["dish_el"], self.cfg["dish_az"]
+        if (el, az) == (old_el, old_az):
             return
-        if self.cfg.get("reset_on_repoint", True) and not self._reset_segment("new_pointing"):
+        split = self.cfg.get("reset_on_repoint", True) or self.integ.avg is None
+        restart = split and self.rx is not None
+        # A fresh receiver generation discards queued pre-repoint blocks.
+        if restart:
+            if not self.stop_rx("new_pointing"):
+                return
+        elif split and not self._reset_segment("new_pointing"):
             return
-        self.cfg["dish_el"], self.cfg["dish_az"] = round(el, 1), round(az, 1)
-        for sp, val in ((self.el_spin, self.cfg["dish_el"]), (self.az_spin, self.cfg["dish_az"])):
+        self.cfg["dish_el"], self.cfg["dish_az"] = el, az
+        saved = self._save()
+        if not saved:
+            self.cfg["dish_el"], self.cfg["dish_az"] = old_el, old_az
+        for sp, key in ((self.el_spin, "dish_el"), (self.az_spin, "dish_az")):
             sp.blockSignals(True)
-            sp.setValue(val)
+            sp.setValue(self.cfg[key])
             sp.blockSignals(False)
-        self._save()
+        if saved and not split:
+            self._mark_mixed_pointing()
         self.tick()
-        self.segment_pointing = self._observation_pointing()
+        self.dirty = True
+        if restart:
+            self.start_rx()
 
     def reset_average(self):
         if self._reset_segment("manual_average_reset"):
@@ -636,6 +686,9 @@ class MainWindow(QMainWindow):
         return calibration_key(self.cfg, self.integ.receiver_diagnostics)
 
     def capture_background(self):
+        if self.bg_progress is not None:
+            self.statusBar().showMessage("Automatic capture is running; stop receiver to cancel", 5000)
+            return
         try:
             captured = self.integ.capture_background(self._bg_key())
         except (OSError, ValueError) as exc:
@@ -696,34 +749,49 @@ class MainWindow(QMainWindow):
             return
         if self.bg_progress is not None:
             return
+        self._pending_bg_key = self._bg_key()
+        self.last_bg_result = None
         self.bg_progress = 0.0
         self.act_autobg.setEnabled(False)
         self.rx.request_background(float(self.cfg.get("auto_bg_offset_mhz", 2.5)),
-                                   float(self.cfg.get("auto_bg_seconds", 60.0)))
+                                   float(self.cfg.get("auto_bg_seconds", 60.0)),
+                                   float(self.cfg.get("line_window_kms", 150.0)))
         self.statusBar().showMessage("Auto background: measuring the receiver's shape away from the hydrogen line…")
         self.dirty = True
 
     def on_bg_progress(self, frac):
-        self.bg_progress = frac
-        self.dirty = True
+        if self._pending_bg_key is not None:
+            self.bg_progress = frac
+            self.dirty = True
 
-    def on_bg_done(self, psd):
+    def on_bg_done(self, payload):
+        pending = self._pending_bg_key
+        self._pending_bg_key = None
         self.bg_progress = None
         self.act_autobg.setEnabled(True)
-        if psd is None:
-            self.statusBar().showMessage("Auto background failed – no data", 6000)
-        else:
-            try:
-                self.integ.set_background(psd, self._bg_key())
-            except (OSError, ValueError) as exc:
-                QMessageBox.warning(self, APP_NAME, f"Automatic background calibration was not saved: {exc}")
-                return
-            if self.mode_combo.currentData() != "background+baseline":
-                self.mode_combo.setCurrentIndex(self.mode_combo.findData("background+baseline"))
-            self.statusBar().showMessage("Auto background done – the receiver's shape is now divided out", 8000)
         self.dirty = True
+        if pending is None:
+            return  # Not a current requested capture.
+        try:
+            if pending != self._bg_key():
+                raise ValueError("Receiver configuration changed during capture")
+            evidence = background_capture.validate_success(payload, pending)
+            self.integ.set_background(payload["psd"], pending, capture=evidence)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            self.last_bg_result = {"complete": False, "reason": str(exc)}
+            self.statusBar().showMessage(f"Auto background rejected: {exc}; previous calibration retained", 15000)
+            if isinstance(exc, OSError):
+                QMessageBox.warning(self, APP_NAME, f"Automatic background calibration was not saved: {exc}")
+            return
+        self.last_bg_result = evidence
+        if self.mode_combo.currentData() != "background+baseline":
+            self.mode_combo.setCurrentIndex(self.mode_combo.findData("background+baseline"))
+        self.statusBar().showMessage("Auto background complete – both offsets captured; center restored", 10000)
 
     def clear_background(self):
+        if self.bg_progress is not None:
+            self.statusBar().showMessage("Automatic capture is running; stop receiver to cancel", 5000)
+            return
         try:
             self.integ.clear_background()
         except OSError as exc:
@@ -737,11 +805,14 @@ class MainWindow(QMainWindow):
         if dlg.exec():
             old = dict(self.cfg)
             new_cfg = dlg.values()
-            acquisition_changed = any(old.get(k) != new_cfg.get(k) for k in
-                                      ("source", "device_index", "center_mhz", "sample_rate", "gain", "ppm", "nfft",
-                                       "dish_az", "dish_el", "integration_s"))
             rx_keys = ("source", "device_index", "center_mhz", "sample_rate", "gain", "ppm", "bias_tee", "nfft", "ffts_per_block")
-            restart_receiver = self.rx is not None and any(old.get(k) != new_cfg.get(k) for k in rx_keys)
+            geometry_keys = ("lat", "lon", "elev_m", "dish_diameter_m", "beam_deg")
+            pointing_changed = any(old.get(k) != new_cfg.get(k) for k in ("dish_az", "dish_el"))
+            split_pointing = pointing_changed and (new_cfg["reset_on_repoint"] or self.integ.avg is None)
+            geometry_changed = any(old.get(k) != new_cfg.get(k) for k in geometry_keys)
+            receiver_changed = any(old.get(k) != new_cfg.get(k) for k in rx_keys)
+            acquisition_changed = receiver_changed or split_pointing or geometry_changed or old["integration_s"] != new_cfg["integration_s"]
+            restart_receiver = self.rx is not None and (receiver_changed or split_pointing or geometry_changed)
             storage_changed = observation_dir(old.get('observation_dir')) != observation_dir(new_cfg.get('observation_dir'))
             candidate_store = self.observations
             if storage_changed:
@@ -771,6 +842,8 @@ class MainWindow(QMainWindow):
             self.cfg = new_cfg
             if not self._save():
                 self.cfg = old
+                if restart_receiver:
+                    self.start_rx()
                 return
             self.observations = candidate_store
             if storage_changed:
@@ -788,13 +861,12 @@ class MainWindow(QMainWindow):
             self.act_lock.setChecked(bool(self.cfg.get("y_fixed", False)))
             self.act_lock.blockSignals(False)
             self._db_center = None
-            if restart_receiver:
-                self.start_rx()
-            if (old["dish_az"], old["dish_el"]) != (self.cfg["dish_az"], self.cfg["dish_el"]) and self.cfg["reset_on_repoint"]:
-                self._reset_segment("settings_pointing_change")
-            self.segment_pointing = self._observation_pointing()
+            if pointing_changed and not acquisition_changed and not storage_changed:
+                self._mark_mixed_pointing()
             self.dirty = True
             self.tick()
+            if restart_receiver:
+                self.start_rx()
 
     def toggle_kiosk(self):
         self.kiosk = not self.kiosk
@@ -824,18 +896,23 @@ class MainWindow(QMainWindow):
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
         d = snapshot_dir()
         png = os.path.join(d, f"hline_{stamp}.png")
+        self.refresh_spectrum()
         self.grab().save(png)
         res = self.last_res
         if res is not None:
             s = self.state
             with open(os.path.join(d, f"hline_{stamp}.csv"), "w", encoding="utf-8") as f:
                 f.write(f"# {APP_NAME} {VERSION} | {self.cfg['site_name']} | UTC {s.get('utc','')}\n")
+                if self.segment_pointing.get("mixed_pointing"):
+                    f.write("# MIXED POINTING: displayed current coordinates are not a direction for this average\n")
                 f.write(f"# dish az={self.cfg['dish_az']} el={self.cfg['dish_el']} beam={beam_width(self.cfg):.1f}deg\n")
                 f.write(f"# RA={s.get('ra',0):.3f} Dec={s.get('dec',0):.3f} (J2000 deg) l={s.get('l',0):.2f} b={s.get('b',0):.2f}\n")
-                f.write(f"# vLSR correction={s.get('corr',0):.3f} km/s  mode={res['mode']}  integration={self.integ.effective_time(self.cfg['integration_s']):.0f}s\n")
-                f.write("v_lsr_kms,freq_mhz,value\n")
+                corr = res["velocity_correction_kms"]
+                frame = res["velocity_frame"]
+                f.write(f"# velocity frame={frame}; applied correction={corr:.3f} km/s  mode={res['mode']}  integration={self.integ.effective_time(self.cfg['integration_s']):.0f}s\n")
+                f.write("v_topocentric_kms,freq_mhz,value\n" if frame == "topocentric" else "v_lsr_kms,freq_mhz,value\n")
                 for v, y in zip(res["v"], res["y"]):
-                    fr = float(astro.vtopo_to_freq(v - s.get("corr", 0)))
+                    fr = float(astro.vtopo_to_freq(v - corr))
                     f.write(f"{v:.3f},{fr:.6f},{y:.5f}\n")
         self.statusBar().showMessage(f"Saved snapshot to {d}", 6000)
 
@@ -865,16 +942,20 @@ class MainWindow(QMainWindow):
                           utc=now.strftime("%Y-%m-%d %H:%M:%S"), lst=lst)
         self.sky.update_state(jd, c)
         clouds = []
-        if self.last_res is not None and abs(b) <= 15:
+        if self.last_res is not None and abs(b) <= 15 and not self.segment_pointing.get("mixed_pointing"):
             clouds = describe_peaks(l, b, self.last_res.get("peaks", []))
         self.galaxy.set_state(l, b, beam_width(c), clouds, future[:3])
         self._update_info()
+
+    def _view_correction(self):
+        # A mixed average has no unique LSR correction. Retain receiver frame.
+        return 0.0 if self.segment_pointing.get("mixed_pointing") else self.state.get("corr", 0.0)
 
     def _axes(self):
         c = self.cfg
         nfft = len(self.integ.avg) if self.integ.avg is not None else int(c["nfft"])
         f = float(c["center_mhz"]) + (np.arange(nfft) - nfft / 2) * float(c["sample_rate"]) / nfft / 1e6
-        v = astro.freq_to_vtopo(f) + self.state.get("corr", 0.0)
+        v = astro.freq_to_vtopo(f) + self._view_correction()
         return f, v
 
     def refresh_spectrum(self):
@@ -891,15 +972,23 @@ class MainWindow(QMainWindow):
             self.spec.display(None, self.state.get("corr", 0.0), title or "Waiting for data…")
             return
         f, v = self._axes()
-        res = process(c, self.integ, f, v, self.integ.background_valid(self._bg_key()), self.state.get("corr", 0.0))
+        corr = self._view_correction()
+        res = process(c, self.integ, f, v, self.integ.background_valid(self._bg_key()), corr)
         if res and res["mode"] == "sdr":
             self.spec.set_view(float(res["v"].min()), float(res["v"].max()))  # whole band, like IF Average
+        if res and self.segment_pointing.get("mixed_pointing"):
+            res["peaks"] = []
+        if res:
+            res["velocity_correction_kms"] = float(corr)
+            res["velocity_frame"] = "topocentric" if self.segment_pointing.get("mixed_pointing") else "lsr"
         self.last_res = res
         t = self.integ.effective_time(float(c["integration_s"]))
         if not title:
             title = f"Hydrogen 21 cm – averaged {t:.0f} s"
         else:
             title += f"  (averaged {t:.0f} s)"
+        if self.segment_pointing.get("mixed_pointing"):
+            title += "   [mixed pointing – topocentric, no single sky direction; peaks hidden]"
         if self.bg_progress is not None:
             title += f"   [measuring background… {self.bg_progress*100:.0f}%]"
         elif res and res.get("baseline_failed"):
@@ -909,7 +998,7 @@ class MainWindow(QMainWindow):
                       if self.integ.background is not None else "   [no background yet – capture background]")
         if res and res.get("spikes"):
             title += f"   ({len(res['spikes'])} interference spike{'s' if len(res['spikes']) != 1 else ''} removed)"
-        self.spec.display(res, self.state.get("corr", 0.0), title,
+        self.spec.display(res, corr, title,
                           show_spikes=bool(c.get("show_spikes", True)) and not self.kiosk,
                           yrange=self._yrange(res) if res else None)
 
@@ -987,7 +1076,9 @@ class MainWindow(QMainWindow):
         scale = float(self.cfg.get("kiosk_font_scale", 1.0))
         res = self.last_res
         lines = []
-        if res and res.get("peaks"):
+        if self.segment_pointing.get("mixed_pointing"):
+            lines.append("Mixed pointing: reset the average for a single sky direction.")
+        elif res and res.get("peaks"):
             parts = []
             for cl in describe_peaks(s["l"], s["b"], res["peaks"]):
                 v = cl["v"]

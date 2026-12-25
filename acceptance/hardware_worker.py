@@ -186,6 +186,61 @@ def run(root, driver_root, groups):
         stop(); return dict(calibration_id=cid,baseline_failed=bool(res['baseline_failed']),
                             mode=res['mode'],max_abs_display=float(np.max(np.abs(res['y']))),
                             note='Numerical safety only; not scientific accuracy')
+    def auto_background():
+        # Bench-only calibration: no astronomical claims, no bias-tee change.
+        settings(gain=36.4, nfft=2048, sample_rate=2400000.0, center_mhz=1420.40575,
+                 auto_bg_seconds=10.0, auto_bg_offset_mhz=2.5, line_window_kms=150.0,
+                 reset_on_repoint=True)
+        start()
+        w.capture_background()
+        old_id=w.integ.background_calibration_id
+        before_count=len(rows())
+        w.auto_background()
+        wait(lambda: w.bg_progress is None, 45, 'automatic background did not finish')
+        evidence=w.last_bg_result
+        assert evidence and evidence['complete'], evidence
+        assert evidence['center_restored']
+        assert len(evidence['sides'])==2
+        assert all(side['valid_blocks']==side['expected_blocks'] for side in evidence['sides'])
+        assert evidence['sides'][0]['valid_samples']==evidence['sides'][1]['valid_samples']
+        for d, center in [(evidence['sides'][0]['readback'],1422905750),
+                          (evidence['sides'][1]['readback'],1417905750),
+                          (evidence['center_readback'],1420405750)]:
+            assert d['driver_center_hz']==center
+            assert d['driver_sample_rate_hz']==2400000 and d['direct_sampling_mode']==0
+        assert w.integ.background_valid(w._bg_key())
+        cid=w.integ.background_calibration_id
+        assert cid and w.integ.background_capture==evidence
+        acquire(w.integ.n+10)
+        active_file=Path(user_dir())/'background.npz'
+        active_bytes=active_file.read_bytes()
+        # Cancellation partway through a fresh capture must leave previous bytes intact.
+        w.auto_background()
+        wait(lambda: w.bg_progress is not None and .05 <= w.bg_progress < .5, 15, 'capture did not begin')
+        stop()
+        assert w.last_bg_result and not w.last_bg_result['complete']
+        assert active_file.read_bytes()==active_bytes and w.integ.background_calibration_id==cid
+        first=rows()[-1]
+        assert first['processing_provenance']['background_calibration']['capture']==evidence
+        assert len(rows())==before_count+1
+        # Software pointing metadata only; bench has no dish attached.
+        start()
+        original=dict(w.segment_pointing)
+        generation=w._rx_generation
+        new_az=(w.cfg['dish_az']+10)%360
+        w.aim_dish(w.cfg['dish_el'],new_az)
+        assert w._rx_generation>generation
+        acquire()
+        assert w.segment_pointing['dish_az_deg']==new_az
+        assert w.segment_pointing['reference_utc']==w.segment_started_utc
+        prior=rows()[-1]
+        assert prior['reason']=='new_pointing' and prior['pointing']==original
+        stop()
+        assert rows()[-1]['pointing']['dish_az_deg']==new_az
+        return dict(previous_manual_id=old_id, automatic_id=cid, capture=evidence,
+                    cancellation_preserved_active_bytes=True, pointing_boundary_verified=True,
+                    note='Bench-only; no astronomical calibration or pointing accuracy asserted')
+
     def interruption(cancel_retry=False):
         # Enable real retry policy only for this guided case; do not speed up production timers.
         settings(auto_reconnect=True); start(); n=len(rows())
@@ -208,7 +263,7 @@ def run(root, driver_root, groups):
             assert w._rx_generation>0; stop(); assert len(rows())==n+2
         settings(auto_reconnect=False)
         return dict(interruption_saved=True,automatic_reconnect=not cancel_retry, retry_canceled=cancel_retry)
-    handlers={'acquisition':acquisition,'settings':live_settings,'calibration':calibration,
+    handlers={'acquisition':acquisition,'settings':live_settings,'calibration':calibration,'auto_background':auto_background,
               'reconnect':lambda:interruption(False),'cancel_retry':lambda:interruption(True)}
     try:
         if rtlsdr_lite.device_count()!=1: raise RuntimeError('Connect exactly one RTL-SDR; close all other SDR programs')

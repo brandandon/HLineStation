@@ -155,6 +155,7 @@ class ObservationStore:
             "applied_in_recomputed_save_view": view.get("background_applied"),
             "mismatched_identity_fields": mismatch,
             "identity": list(key),
+            "capture": getattr(integ, "background_capture", None),
             "spectrum_sha256": hashlib.sha256(arr.tobytes()).hexdigest(),
             "spectrum_bins": int(arr.size),
             "calibration_id": getattr(integ, "background_calibration_id", None),
@@ -174,6 +175,7 @@ class ObservationStore:
             "settings": {k: cfg.get(k) for k in keys},
             "receiver_diagnostics": dict(getattr(integ, "receiver_diagnostics", {}) or {}),
             "pointing": dict(pointing), "spectrum_count": int(integ.n),
+            "pointing_settings_note": "Settings describe save-time pointing; use pointing reference and changes for segment history",
             "elapsed_integration_s": float(integ.t_total),
             "effective_integration_s": float(integ.effective_time(float(cfg["integration_s"]))),
             "power_units": "linear relative power spectral density (uncalibrated)",
@@ -181,6 +183,7 @@ class ObservationStore:
             "frequency_axis": "center_mhz + (bin - nfft/2) * sample_rate_hz / nfft / 1e6",
             "acquisition_timing": {
                 "acquired_sample_duration_s": float(integ.t_total),
+                "wall_clock_reference": "From segment start; new UI observations use first accepted spectrum receipt (approximate)",
                 "wall_clock_duration_s": max(0.0, (datetime.now(timezone.utc) - datetime.fromisoformat(started_utc)).total_seconds()),
                 "averaging_time_constant_s": float(cfg.get("integration_s", 0)),
                 "effective_integration_is_estimate": True,
@@ -192,9 +195,12 @@ class ObservationStore:
                 "beam_width_method": "configured" if float(cfg.get("beam_deg") or 0) > 0 else "approx_70_lambda_over_D",
                 "beam_width_configured_deg": float(cfg.get("beam_deg") or 0),
             },
-            "pointing_reference_utc": started_utc,
+            "pointing_reference_utc": pointing.get("reference_utc", started_utc),
             "pointing_reference_frame": "ICRS/J2000 approximate; az/el input",
-            "pointing_reference_note": "Snapshot at segment start, not time-averaged beam track",
+            "pointing_reference_note": ("Mixed operator-entered pointings; no single sky direction applies"
+                                        if pointing.get("mixed_pointing") else
+                                        "Approximate snapshot at first accepted spectrum, not time-averaged beam track"
+                                        if pointing.get("reference_utc") else "Snapshot at segment start, not time-averaged beam track"),
             "pointing_measurement_method": "operator-entered azimuth/elevation; no pointing encoder verification",
             "coordinate_calculation_note": "Derived sky coordinates are approximate; full time-series sky drift/Doppler provenance not recorded",
             "processing_provenance": {

@@ -11,6 +11,7 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 from . import astro
+from . import background_capture as bg
 
 
 class ReceiverThread(QThread):
@@ -19,7 +20,7 @@ class ReceiverThread(QThread):
     opened = Signal(str)                  # description of device
     diagnostics = Signal(object)          # driver-reported receiver identity and tuning
     bgProgress = Signal(float)            # 0..1 while an auto-background is running
-    bgDone = Signal(object)               # averaged off-frequency spectrum (or None on failure)
+    bgDone = Signal(object)               # structured result: PSD plus capture evidence, or failure
     acquisitionEnded = Signal(str, bool)  # reason, unexpected (device error or unrequested exit)
 
     def __init__(self, cfg: dict, parent=None):
@@ -33,14 +34,14 @@ class ReceiverThread(QThread):
         self._stop_requested = True
         self._running = False
 
-    def request_background(self, offset_mhz: float, seconds: float):
+    def request_background(self, offset_mhz: float, seconds: float, line_window_kms: float = 150.0):
         """Measure the receiver's own bandpass by tuning away from the hydrogen line.
 
         Half the time is spent at centre+offset and half at centre-offset; averaging the
         two cancels any slow slope of the feed's RF filter. The hydrogen line is outside
-        the band at both settings, so what remains is purely the receiver's shape.
+        the protected window at both settings. Other RF signals may still be present.
         """
-        self._bg_req = (float(offset_mhz), float(seconds))
+        self._bg_req = (float(offset_mhz), float(seconds), float(line_window_kms))
 
     # ---------------------------------------------------------------- helpers
     def _psd(self, samples: np.ndarray, nfft: int, window: np.ndarray) -> np.ndarray:
@@ -52,6 +53,71 @@ class ReceiverThread(QThread):
 
 
 class RtlSdrThread(ReceiverThread):
+    def _capture_background(self, sdr, center_hz, rate, block, nfft, window, request):
+        offset, secs, line_window = request
+        evidence = bg.capture_evidence(center_hz / 1e6, rate, block, offset, secs, line_window, "rtlsdr", nfft)
+        try:
+            targets, count = bg.plan(center_hz / 1e6, rate, block, offset, secs, line_window)
+        except ValueError as exc:
+            return bg.result(evidence, reason=str(exc))
+        means = []
+        reason = None
+        # Every planned full block is required. Short/invalid captures fail
+        # rather than silently weighting the better-sampled side more heavily.
+        try:
+            for i, target in enumerate(targets):
+                if not self._running:
+                    reason = "Capture canceled"
+                    break
+                side = bg.side_evidence(target, rate, block, count)
+                evidence["sides"].append(side)
+                sdr.set_center_freq(target * 1e6)
+                side["readback"] = sdr.verify_tuning(target * 1e6, rate)
+                sdr.reset_buffer()
+                settling = sdr.read_samples(block)
+                if len(settling) != block:
+                    reason = "Incomplete settling read at background offset"
+                    break
+                accum = np.zeros(nfft, dtype=np.float64)
+                for k in range(count):
+                    if not self._running:
+                        reason = "Capture canceled"
+                        break
+                    x = sdr.read_samples(block)
+                    if not self._running:
+                        reason = "Capture canceled"
+                        break
+                    if len(x) != block:
+                        reason = "Short read at background offset; complete blocks required"
+                        break
+                    p = self._psd(x.astype(np.complex64), nfft, window)
+                    if not bg.valid_psd(p, nfft):
+                        reason = "Invalid power at background offset"
+                        break
+                    accum += p
+                    bg.add_block(side)
+                    self.bgProgress.emit((i * count + k + 1) / (2 * count))
+                if reason:
+                    break
+                means.append(accum / count)
+        finally:
+            # An exception restoring the center is fatal: no success event,
+            # no further samples at an unverified tuning.
+            sdr.set_center_freq(center_hz)
+            evidence["center_readback"] = sdr.verify_tuning(center_hz, rate)
+            sdr.reset_buffer()
+            if self._running and len(sdr.read_samples(block)) != block:
+                raise IOError("Incomplete settling read after background center restoration")
+            evidence["center_restored"] = True
+        if not self._running:
+            reason = "Capture canceled"
+        if reason or len(means) != 2:
+            return bg.result(evidence, reason=reason or "Incomplete two-offset capture")
+        psd = (means[0] + means[1]) / 2
+        if not bg.valid_psd(psd, nfft):
+            return bg.result(evidence, reason="Invalid combined background power")
+        return bg.result(evidence, psd)
+
     def run(self):
         self._running = True
         self._stop_requested = False
@@ -100,33 +166,9 @@ class RtlSdrThread(ReceiverThread):
             self.status.emit("Receiving", False)
             while self._running:
                 if self._bg_req is not None:
-                    offset, secs = self._bg_req
+                    request = self._bg_req
                     self._bg_req = None
-                    acc, n_acc = None, 0
-                    per_side = max(2, int(round(secs / 2 / (block / rate))))
-                    try:
-                        for side_i, sign in enumerate((+1, -1)):
-                            sdr.set_center_freq(center_hz + sign * offset * 1e6)
-                            sdr.verify_tuning(center_hz + sign * offset * 1e6, rate)
-                            sdr.reset_buffer()
-                            sdr.read_samples(block)  # settle after retune
-                            for k in range(per_side):
-                                if not self._running:
-                                    break
-                                x = sdr.read_samples(block)
-                                if len(x) < nfft:
-                                    continue
-                                p = self._psd(x.astype(np.complex64), nfft, window)
-                                acc = p if acc is None else acc + p
-                                n_acc += 1
-                                self.bgProgress.emit((side_i * per_side + k + 1) / (2 * per_side))
-                    finally:
-                        sdr.set_center_freq(center_hz)
-                        sdr.verify_tuning(center_hz, rate)
-                        sdr.reset_buffer()
-                        if self._running:
-                            sdr.read_samples(block)
-                    self.bgDone.emit(acc / n_acc if n_acc else None)
+                    self.bgDone.emit(self._capture_background(sdr, center_hz, rate, block, nfft, window, request))
                     continue
                 x = sdr.read_samples(block)
                 if len(x) < nfft:
@@ -195,18 +237,38 @@ class SimulatorThread(ReceiverThread):
         last = 0.0
         while self._running:
             if self._bg_req is not None:
-                _offset, secs = self._bg_req
+                offset, secs, line_window = self._bg_req
                 self._bg_req = None
-                steps = max(4, int(secs / dt))
-                acc = np.zeros(nfft)
-                for k in range(steps):
-                    if not self._running:
+                block = nfft * navg
+                evidence = bg.capture_evidence(center, rate, block, offset, secs, line_window, "simulator", nfft)
+                try:
+                    targets, count = bg.plan(center, rate, block, offset, secs, line_window)
+                except ValueError as exc:
+                    self.bgDone.emit(bg.result(evidence, reason=str(exc)))
+                    continue
+                means = []
+                for i, target in enumerate(targets):
+                    side = bg.side_evidence(target, rate, block, count)
+                    evidence["sides"].append(side)
+                    acc = np.zeros(nfft)
+                    for k in range(count):
+                        if not self._running:
+                            break
+                        noise = np.random.chisquare(2 * navg, nfft) / (2 * navg)
+                        self.msleep(int(dt * 1000))
+                        if not self._running:
+                            break
+                        acc += bandpass * noise * 1e4
+                        bg.add_block(side)
+                        self.bgProgress.emit((i * count + k + 1) / (2 * count))
+                    if side["valid_blocks"] != count:
                         break
-                    noise = np.random.chisquare(2 * navg, nfft) / (2 * navg)
-                    acc += bandpass * noise * 1e4
-                    self.bgProgress.emit((k + 1) / steps)
-                    self.msleep(int(dt * 1000))
-                self.bgDone.emit(acc / max(1, k + 1) if self._running else None)
+                    means.append(acc / count)
+                evidence["center_restored"] = True  # virtual tuning only
+                if not self._running or len(means) != 2:
+                    self.bgDone.emit(bg.result(evidence, reason="Capture canceled or incomplete"))
+                else:
+                    self.bgDone.emit(bg.result(evidence, (means[0] + means[1]) / 2))
                 continue
             now = time.time()
             if now - last > 2.0:

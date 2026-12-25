@@ -30,7 +30,7 @@ class HardwarePanel(QWidget):
         self.pick_out=QPushButton('Choose report folder'); self.pick_out.clicked.connect(self.choose_output); layout.addWidget(self.pick_out)
         self.checks={}; self.states={}
         for key,label in GROUPS.items():
-            row=QHBoxLayout(); cb=QCheckBox(label); cb.setChecked(key not in ('reconnect','cancel_retry'))
+            row=QHBoxLayout(); cb=QCheckBox(label); cb.setChecked(key not in ('reconnect','cancel_retry','auto_background'))
             st=QLabel('Ready'); row.addWidget(cb,1); row.addWidget(st); layout.addLayout(row)
             self.checks[key]=cb; self.states[key]=st
         self.approve=QCheckBox('I confirm the safety conditions above and approve real RTL-SDR access.'); layout.addWidget(self.approve)

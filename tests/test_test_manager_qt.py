@@ -42,6 +42,7 @@ def test_hardware_tab_defaults_and_approval_gate(tmp_path,monkeypatch):
     assert not h.approve.isChecked()
     assert not h.checks['reconnect'].isChecked()
     assert not h.checks['cancel_retry'].isChecked()
+    assert not h.checks['auto_background'].isChecked()
     messages=[]
     monkeypatch.setattr(QMessageBox,'warning',lambda *args:messages.append(args))
     h.start(); assert messages and h.process is None

@@ -11,6 +11,7 @@ GROUPS = {
     'calibration': 'Background compatibility and baseline safety',
     'reconnect': 'Guided USB interruption and automatic reconnect',
     'cancel_retry': 'Guided cancellation of automatic reconnect',
+    'auto_background': 'Patch 08: automatic background, cancellation and pointing boundary',
 }
 
 

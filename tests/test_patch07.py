@@ -242,7 +242,8 @@ class TestReceiverThread(unittest.TestCase):
         driver.fail = failure
         r = radio(driver)
         r.name = "Fake RTL-SDR"
-        r.read_samples = Mock(side_effect=lambda n: np.ones(n, dtype=np.complex64))
+        rng = np.random.default_rng(12345)
+        r.read_samples = Mock(side_effect=lambda n: (rng.normal(size=n) + 1j*rng.normal(size=n)).astype(np.complex64))
         worker = RtlSdrThread(dict(nfft=2048, sample_rate=RATE, center_mhz=CENTER/1e6,
                                    device_index=0, gain=36.4, ppm=0, bias_tee=False))
         opened, received, ended, status, diagnostics, backgrounds = [], [], [], [], [], []
@@ -290,6 +291,7 @@ class TestReceiverThread(unittest.TestCase):
         tunes = [value for step, value in (c for c in d.calls if c[0]=="center")]
         self.assertEqual(tunes, [CENTER, CENTER, CENTER+2500000, CENTER-2500000, CENTER])
         self.assertEqual(len(backgrounds), 1)
+        self.assertTrue(backgrounds[0]["capture"]["complete"])
         self.assertEqual(len(received), 2)
         self.assertEqual(ended, [("operator_stop", False)])
 

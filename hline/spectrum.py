@@ -98,9 +98,14 @@ class SpectrumWidget(pg.GraphicsLayoutWidget):
         self.top_axis.picture = None
         self.top_axis.update()
         if res is None:
+            for it in self.peak_items:
+                self.plot.removeItem(it)
+            self.peak_items = []
             self.curve.setData([], [])
             self._set_title(title)
             return
+        self.plot.setLabel("bottom", "Receiver topocentric velocity, km/s" if res.get("velocity_frame") == "topocentric"
+                           else "Velocity relative to the Sun's neighbourhood (LSR), km/s")
         v, y = res["v"], res["y"]
         self.curve.setData(v, y)
         db = res["mode"] in ("raw", "sdr")

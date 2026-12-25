@@ -30,6 +30,7 @@ class Integrator:
         self.background = None
         self.background_key = None
         self.background_calibration_id = None
+        self.background_capture = None
         self._load_background()
 
     # ------------------------------------------------------------ averaging
@@ -123,7 +124,7 @@ class Integrator:
             raise ValueError("Background FFT size does not match the spectrum")
         return arr
 
-    def _write_background(self, psd, key):
+    def _write_background(self, psd, key, capture=None):
         # Write/flush/sync/replace: never destroy a previous calibration on a
         # failed write or partial NPZ update.
         destination = self._bg_path()
@@ -131,7 +132,8 @@ class Integrator:
         fd, temp = tempfile.mkstemp(prefix=".hline-bg-", suffix=".npz", dir=os.path.dirname(destination))
         try:
             with os.fdopen(fd, "wb") as stream:
-                np.savez_compressed(stream, bg=psd, key_json=np.array(json.dumps(list(key), allow_nan=False)))
+                np.savez_compressed(stream, bg=psd, key_json=np.array(json.dumps(list(key), allow_nan=False)),
+                                    capture_json=np.array(json.dumps(capture, allow_nan=False)))
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temp, destination)
@@ -142,20 +144,23 @@ class Integrator:
     def capture_background(self, key):
         if self.avg is None:
             return False
-        self.set_background(self.avg, key)
+        self.set_background(self.avg, key, capture={"method": "manual_average", "source": key[0],
+                                                  "captured_utc": datetime.now(timezone.utc).isoformat(),
+                                                  "averaged_blocks": self.n, "acquired_sample_duration_s": self.t_total})
         return True
 
-    def set_background(self, psd, key):
+    def set_background(self, psd, key, capture=None):
         arr = self._check_background(psd, key)
         key = tuple(key)
         # First archive the full reference spectrum; the active-file write then
         # switches the preferred calibration without replacing its history.
         calibration_id = self._archive_background(arr, key)
-        self._write_background(arr, key)
+        self._write_background(arr, key, capture)
         # Update memory only after a durable save succeeds.
         self.background = arr.copy()
         self.background_key = key
         self.background_calibration_id = calibration_id
+        self.background_capture = json.loads(json.dumps(capture, allow_nan=False))
 
     def clear_background(self):
         try:
@@ -166,11 +171,13 @@ class Integrator:
         self.background = None
         self.background_key = None
         self.background_calibration_id = None
+        self.background_capture = None
 
     def _load_background(self):
         try:
             with np.load(self._bg_path(), allow_pickle=False) as saved:
                 bg = saved["bg"].copy()
+                capture = json.loads(str(saved["capture_json"].item())) if "capture_json" in saved else None
                 if "key_json" in saved:
                     key = tuple(json.loads(str(saved["key_json"].item())))
                 else:
@@ -181,6 +188,7 @@ class Integrator:
                 self._check_background(bg, key)
             self.background = bg
             self.background_key = key
+            self.background_capture = capture if isinstance(capture, dict) else None
             # Existing Patch 01-03 backgrounds predate the immutable catalog.
             # Archive them on first load; do not advertise a missing archive.
             self.background_calibration_id = None
@@ -198,6 +206,7 @@ class Integrator:
             self.background = None
             self.background_key = None
             self.background_calibration_id = None
+            self.background_capture = None
 
     def background_valid(self, key) -> bool:
         if self.background is None or self.background_key is None:
