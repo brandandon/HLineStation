@@ -22,6 +22,7 @@ from .observations import ObservationStore, utc_stamp
 from .recovery import preserve_checkpoint
 from .receiver_events import is_current_event
 from .reconnect import retry_delay
+from .timed_observation import TimedObservation, interval_seconds
 from .processing import Integrator, describe_peaks, process, calibration_key
 from .sdr import RtlSdrThread, SimulatorThread
 from .settings_dialog import SettingsDialog
@@ -93,6 +94,7 @@ class MainWindow(QMainWindow):
         self.segment_started_utc = utc_stamp()
         self.segment_pointing = {}
         self._last_checkpoint_count = 0
+        self.timed_observation = TimedObservation()
         self.rx = None
         self._rx_generation = 0  # Invalidates queued signals from retired receivers.
         self._rx_ended_reason = None
@@ -154,6 +156,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Ready")
         self.save_indicator = QLabel("Last saved: not yet")
         self.save_indicator.setTextFormat(Qt.TextFormat.PlainText)
+        self.auto_save_indicator = QLabel()
+        self.auto_save_indicator.setTextFormat(Qt.TextFormat.PlainText)
+        self.statusBar().addPermanentWidget(self.auto_save_indicator)
         self.statusBar().addPermanentWidget(self.save_indicator)
         self._restore_last_save()
 
@@ -301,6 +306,7 @@ class MainWindow(QMainWindow):
         self.segment_started_utc = utc_stamp()
         self.segment_pointing = {}
         self._last_checkpoint_count = 0
+        self.timed_observation.reset()
 
     def _mark_mixed_pointing(self):
         if self.integ.avg is None:
@@ -397,8 +403,12 @@ class MainWindow(QMainWindow):
             if hasattr(self, "save_indicator"):
                 self.save_indicator.setText("Save failed — data retained")
                 self.save_indicator.setToolTip(str(exc))
-            QMessageBox.critical(self, APP_NAME, "Could not save the observation. Averaging will NOT be reset.\n"
-                                 f"{type(exc).__name__}: {exc}")
+            if reason == "timed_observation":
+                self.statusBar().showMessage(
+                    f"Automatic save failed; data retained; retry in 60 s: {exc}", 60000)
+            else:
+                QMessageBox.critical(self, APP_NAME, "Could not save the observation. Averaging will NOT be reset.\n"
+                                     f"{type(exc).__name__}: {exc}")
             return False
 
     def _reset_segment(self, reason):
@@ -619,6 +629,7 @@ class MainWindow(QMainWindow):
         if self.integ.avg is None:
             now = astro.utc_now()
             self.segment_started_utc = now.isoformat()
+            self.timed_observation.first_block()
             self.segment_pointing = self._observation_pointing(now)
             self.segment_pointing.update(mixed_pointing=False, pointing_changes=[],
                                          reference_method="first accepted spectrum receipt UTC (approximate)")
@@ -628,6 +639,27 @@ class MainWindow(QMainWindow):
         if self._reconnect_attempts and self.integ.t_total >= 30.0:
             self._reconnect_attempts = 0
         self.dirty = True
+        if self.timed_observation.due(interval_seconds(self.cfg), paused=self.bg_progress is not None):
+            # This block belongs to the current segment. Only reset after its
+            # complete raw average and calibration have been durably saved.
+            if not self._reset_segment("timed_observation"):
+                self.timed_observation.failed()
+
+    def _update_auto_save_indicator(self):
+        interval = interval_seconds(self.cfg)
+        if not interval:
+            self.auto_save_indicator.hide()
+            return
+        self.auto_save_indicator.show()
+        remaining = self.timed_observation.remaining(interval)
+        if self.bg_progress is not None:
+            label = "Auto save: calibration pause"
+        elif self.rx is None or remaining is None:
+            label = "Auto save: waiting for data"
+        else:
+            prefix = "Auto save retry" if self.timed_observation.retry_at is not None else "Next save"
+            label = f"{prefix}: {remaining // 60:02d}:{remaining % 60:02d}"
+        self.auto_save_indicator.setText(label)
 
     def on_status(self, msg, err):
         if err:
@@ -811,7 +843,9 @@ class MainWindow(QMainWindow):
             split_pointing = pointing_changed and (new_cfg["reset_on_repoint"] or self.integ.avg is None)
             geometry_changed = any(old.get(k) != new_cfg.get(k) for k in geometry_keys)
             receiver_changed = any(old.get(k) != new_cfg.get(k) for k in rx_keys)
-            acquisition_changed = receiver_changed or split_pointing or geometry_changed or old["integration_s"] != new_cfg["integration_s"]
+            acquisition_changed = (receiver_changed or split_pointing or geometry_changed
+                                   or old["integration_s"] != new_cfg["integration_s"]
+                                   or interval_seconds(old) != interval_seconds(new_cfg))
             restart_receiver = self.rx is not None and (receiver_changed or split_pointing or geometry_changed)
             storage_changed = observation_dir(old.get('observation_dir')) != observation_dir(new_cfg.get('observation_dir'))
             candidate_store = self.observations
@@ -918,6 +952,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- updating
     def tick(self):
+        self._update_auto_save_indicator()
         c = self.cfg
         now = astro.utc_now()
         jd = astro.julian_date(now)

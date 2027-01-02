@@ -21,6 +21,7 @@ DEFAULTS = {
     "dish_diameter_m": 0.7,
     "beam_deg": 0.0,              # 0 = compute from diameter
     "reset_on_repoint": True,
+    "auto_observation_minutes": 0,  # 0 = off; wall elapsed from first accepted block
     "observation_dir": "",  # blank = Documents/H-Line Station/Observations
 
     # Receiver

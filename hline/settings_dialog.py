@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from .config import MODES, beam_width
+from .timed_observation import interval_seconds
 
 
 def _dspin(lo, hi, val, dec=2, step=1.0, suffix=""):
@@ -110,6 +111,17 @@ class SettingsDialog(QDialog):
         w["observation_dir"].setPlaceholderText("Default: Documents/H-Line Station/Observations")
         fl.addRow("Observation folder", w["observation_dir"])
         fl.addRow("", QLabel("Existing observations are not moved automatically.\nNew observations use the new folder after applying settings."))
+        w["auto_observation_minutes"] = QSpinBox()
+        w["auto_observation_minutes"].setRange(0, 1440)
+        w["auto_observation_minutes"].setSpecialValueText("Off (manual saves)")
+        w["auto_observation_minutes"].setSuffix(" min")
+        w["auto_observation_minutes"].setValue(int(interval_seconds(cfg) / 60))
+        fl.addRow("Automatic observation interval", w["auto_observation_minutes"])
+        note = QLabel("Save a separate raw observation and start a new average at each interval.\n"
+                      "Continues until Stop; receiver stays running. For full-segment averages,\n"
+                      "set Processing > Averaging time to forever (until reset).")
+        note.setWordWrap(True)
+        fl.addRow("", note)
         tabs.addTab(t, "Storage")
 
         # processing

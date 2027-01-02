@@ -18,6 +18,7 @@ import numpy as np
 from .paths import observation_dir, user_dir
 from .config import beam_width
 from .processing import calibration_key
+from .timed_observation import interval_seconds
 
 SCHEMA_VERSION = 1
 
@@ -165,7 +166,7 @@ class ObservationStore:
 
     def _metadata(self, cfg, integ, pointing, reason, started_utc):
         keys = ("source", "device_index", "center_mhz", "sample_rate", "gain", "ppm",
-                "bias_tee", "nfft", "ffts_per_block", "integration_s", "mode",
+                "bias_tee", "nfft", "ffts_per_block", "integration_s", "mode", "auto_observation_minutes",
                 "site_name", "lat", "lon", "elev_m", "dish_az", "dish_el",
                 "dish_diameter_m", "beam_deg")
         return {
@@ -189,6 +190,11 @@ class ObservationStore:
                 "effective_integration_is_estimate": True,
                 "effective_independent_blocks_estimate": float(integ.effective_independent_blocks()) if hasattr(integ, 'effective_independent_blocks') else None,
                 "effective_duration_not_true_radiometer_exposure": True,
+            },
+            "timed_observation": {
+                "interval_seconds": interval_seconds(cfg),
+                "scheduled_boundary": reason == "timed_observation",
+                "basis": "monotonic elapsed time from first accepted block; save at next accepted block; calibration defers boundary",
             },
             "beam_metadata": {
                 "beam_width_deg": beam_width(cfg),
