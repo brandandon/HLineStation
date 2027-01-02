@@ -23,6 +23,7 @@ from .recovery import preserve_checkpoint
 from .receiver_events import is_current_event
 from .reconnect import retry_delay
 from .timed_observation import TimedObservation, interval_seconds
+from .drift_dialog import DriftDialog
 from .processing import Integrator, describe_peaks, process, calibration_key
 from .sdr import RtlSdrThread, SimulatorThread
 from .settings_dialog import SettingsDialog
@@ -106,6 +107,7 @@ class MainWindow(QMainWindow):
         self._reconnect_timer = QTimer(self)
         self._reconnect_timer.setSingleShot(True)
         self._reconnect_timer.timeout.connect(self._run_reconnect)
+        self._drift_dialog = None
         self.last_save = None
         self.last_save_error = None
         self.dirty = False
@@ -254,6 +256,7 @@ class MainWindow(QMainWindow):
                                "Do this with the dish pointed well away from the Milky Way."),
                               ("Clear background", self.clear_background, "Forget the saved background"),
                               ("⚙ Settings", self.open_settings, "Site, dish, receiver and display settings"),
+                              ("Drift scan", self.open_drift_review, "Review saved observations, quality, spectrum heatmap and history"),
                               ("⛶ Outreach mode", self.toggle_kiosk, "Full-screen display for the public (F11, Esc to leave)"),
                               ("📷 Snapshot", self.snapshot, "Save a picture and the spectrum data (S)")):
             if text is None:
@@ -385,6 +388,13 @@ class MainWindow(QMainWindow):
             if hasattr(self, "save_indicator"):
                 self.save_indicator.setText("Last saved: " + self.last_save[0][11:19] + " UTC")
                 self.save_indicator.setToolTip(str(path))
+                try:
+                    _p, saved = ObservationStore.read(path)
+                    q = saved.get("quality_assessment", {})
+                    label = q.get("classification", "unassessed")
+                    self.save_indicator.setText(self.save_indicator.text() + " | Quality: " + label.title())
+                except Exception:
+                    pass
             self.last_save_error = None
             try:
                 self.observations.clear_checkpoint()
@@ -901,6 +911,14 @@ class MainWindow(QMainWindow):
             self.tick()
             if restart_receiver:
                 self.start_rx()
+
+    def open_drift_review(self):
+        if self._drift_dialog is None:
+            self._drift_dialog = DriftDialog(self.observations.root, self)
+            self._drift_dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self._drift_dialog.destroyed.connect(lambda *_: setattr(self, "_drift_dialog", None))
+        self._drift_dialog.show()
+        self._drift_dialog.raise_()
 
     def toggle_kiosk(self):
         self.kiosk = not self.kiosk

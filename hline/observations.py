@@ -19,6 +19,7 @@ from .paths import observation_dir, user_dir
 from .config import beam_width
 from .processing import calibration_key
 from .timed_observation import interval_seconds
+from .quality import assess, unavailable
 
 SCHEMA_VERSION = 1
 
@@ -262,6 +263,13 @@ class ObservationStore:
             return None
         metadata = self._metadata(cfg, integ, pointing, reason, started_utc)
         self._validate(integ.avg, metadata)
+        # Screening is advisory: an assessment error cannot block raw saving.
+        try:
+            provenance = metadata["processing_provenance"]["background_calibration"]
+            bg = integ.background if provenance.get("compatible_at_save") and provenance.get("calibration_id") else None
+            metadata["quality_assessment"], _profile = assess(integ.avg, metadata, bg)
+        except Exception as exc:
+            metadata["quality_assessment"] = unavailable(str(exc))
         self._preserve_calibration(integ)
         if checkpoint:
             target = self.checkpoint
