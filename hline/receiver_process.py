@@ -29,6 +29,10 @@ class RtlSdrProcess(ReceiverThread):
     STOP_GRACE = 1.25
     ERROR_GRACE = 2.0
     KILL_WAIT_MS = 700
+    # Keep native Qt waits short and allow other Python threads (including
+    # GUI callbacks) to run between polls, even when the pipe stays busy.
+    IPC_WAIT_MS = 10
+    IPC_YIELD_SECONDS = 0.005
 
     def __init__(self, cfg, parent=None):
         super().__init__(cfg, parent)
@@ -150,7 +154,11 @@ class RtlSdrProcess(ReceiverThread):
                             last_progress = now
                             self._log("background_requested")
                 if state_running():
-                    proc.waitForReadyRead(50)
+                    proc.waitForReadyRead(self.IPC_WAIT_MS)
+                    # Never spin through consecutive native waits without
+                    # yielding Python execution. Buffered bytes remain in Qt;
+                    # the existing parser still delivers every complete PSD.
+                    time.sleep(self.IPC_YIELD_SECONDS)
                 drain_diagnostics()
                 for kind, *args in take_messages():
                     now = time.monotonic()
