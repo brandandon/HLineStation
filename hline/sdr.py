@@ -119,8 +119,10 @@ class RtlSdrThread(ReceiverThread):
         return bg.result(evidence, psd)
 
     def run(self):
-        self._running = True
-        self._stop_requested = False
+        self._running = not self._stop_requested
+        if not self._running:
+            self.acquisitionEnded.emit("operator_stop", False)
+            return
         failure = None
         c = self.cfg
         nfft = int(c["nfft"])

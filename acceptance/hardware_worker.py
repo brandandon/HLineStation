@@ -268,7 +268,7 @@ def run(root, driver_root, groups):
     try:
         if rtlsdr_lite.device_count()!=1: raise RuntimeError('Connect exactly one RTL-SDR; close all other SDR programs')
         # Bind the loaded DLL hash into the report; not the DLL itself.
-        w=MainWindow(); w.show(); qt.processEvents()
+        w=MainWindow(); w._hardware_test_driver = str(dll.resolve()); w.show(); qt.processEvents()
         assert w.rx is None and w.observations.root.resolve()==obs.resolve()
         for key in groups:
             check_cancel(); emit('case', key=key,status='running'); t=time.monotonic()

@@ -5,6 +5,7 @@ import math
 import html as html_utils
 import os
 import sys
+import time
 from datetime import datetime
 
 import numpy as np
@@ -25,7 +26,9 @@ from .reconnect import retry_delay
 from .timed_observation import TimedObservation, interval_seconds
 from .drift_dialog import DriftDialog
 from .processing import Integrator, describe_peaks, process, calibration_key
-from .sdr import RtlSdrThread, SimulatorThread
+from .sdr import SimulatorThread
+from .receiver_process import RtlSdrProcess as RtlSdrThread
+from .receiver_log import record as receiver_log
 from .settings_dialog import SettingsDialog
 from .skydome import SkyDome
 from .spectrum import SpectrumWidget
@@ -104,6 +107,10 @@ class MainWindow(QMainWindow):
         self._reconnect_attempts = 0
         self._retry_serial = None
         self._retry_active = False
+        self._rx_receiving = False
+        self._rx_outage_started = None
+        self._last_rx_block_utc = None
+        self._last_rx_block_monotonic = None
         self._reconnect_timer = QTimer(self)
         self._reconnect_timer.setSingleShot(True)
         self._reconnect_timer.timeout.connect(self._run_reconnect)
@@ -396,6 +403,8 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
             self.last_save_error = None
+            self._rx_log("observation_saved", reason=reason, file=path.name,
+                         accepted_blocks=self.integ.n)
             try:
                 self.observations.clear_checkpoint()
             except OSError as exc:
@@ -477,7 +486,16 @@ class MainWindow(QMainWindow):
             return
         return method(*args)
 
+    def _rx_log_path(self):
+        return self.observations.root / ("receiver_events_" + self.observations.session_id[:8] + ".jsonl")
+
+    def _rx_log(self, event, **fields):
+        if self.cfg.get("source") == "rtlsdr":
+            receiver_log(self._rx_log_path(), event, generation=self._rx_generation, **fields)
+
     def _cancel_reconnect(self):
+        if self._retry_active or self._reconnect_timer.isActive():
+            self._rx_log("retry_canceled")
         self._reconnect_timer.stop()
         self._retry_active = False
         self._reconnect_attempts = 0
@@ -488,12 +506,14 @@ class MainWindow(QMainWindow):
         attempt = self._reconnect_attempts + 1
         delay = retry_delay(attempt, maximum=int(self.cfg.get("reconnect_max_attempts", 5)))
         if delay is None:
+            self._rx_log("retry_exhausted", attempts=self._reconnect_attempts)
             self.statusBar().showMessage("RTL-SDR reconnect attempts exhausted; start manually", 0)
             return False
         self._reconnect_attempts = attempt
         self._retry_active = True
         self.statusBar().showMessage(
             f"RTL-SDR interrupted; attempt {attempt} in {delay}s. Stop cancels retry.", 0)
+        self._rx_log("retry_scheduled", attempt=attempt, delay_seconds=delay)
         self._reconnect_timer.start(delay * 1000)
         return True
 
@@ -506,12 +526,14 @@ class MainWindow(QMainWindow):
         # Do not reset the retry count. A subsequent early failure consumes
         # another attempt. Only sustained acquisition resets this counter.
         self._retry_active = False
+        self._rx_log("retry_started", attempt=self._reconnect_attempts)
         self.start_rx(retry=True)
 
     def start_rx(self, retry=False):
         if not retry:
             self._cancel_reconnect()
             self._retry_serial = None
+            self._rx_outage_started = None
         if getattr(self, "_recovery_blocked", False):
             return False
         if self.rx is not None:
@@ -520,6 +542,10 @@ class MainWindow(QMainWindow):
         if not self._reset_segment("receiver_restart"):
             return False
         self.rx_error = ""
+        self.device_desc = ""
+        self._rx_receiving = False
+        self._last_rx_block_utc = None
+        self._last_rx_block_monotonic = None
         self.integ.receiver_diagnostics = {}
         self._rx_ended_reason = None
         self._rx_end_unexpected = False
@@ -528,7 +554,13 @@ class MainWindow(QMainWindow):
         if self.cfg["source"] == "simulator":
             self.rx = SimulatorThread(self._rx_cfg(), self._pointing, self)
         else:
-            self.rx = RtlSdrThread(dict(self._rx_cfg(), expected_usb_serial=self._retry_serial if retry else None), self)
+            opts = dict(self._rx_cfg(), expected_usb_serial=self._retry_serial if retry else None,
+                        _event_log=str(self._rx_log_path()))
+            if getattr(self, "_hardware_test_driver", None):
+                opts["_bench_driver"] = self._hardware_test_driver
+            self.rx = RtlSdrThread(opts, self)
+            self._rx_log("acquisition_start", retry=retry, attempt=self._reconnect_attempts)
+            self.statusBar().showMessage("Starting RTL-SDR; waiting for first valid spectrum")
         # Queued signals already in Qt's event loop may fire after stop/wait.
         # Each callback must verify the worker's generation before mutating state.
         for signal, handler in (
@@ -552,6 +584,7 @@ class MainWindow(QMainWindow):
     def stop_rx(self, reason="receiver_stop"):
         # An operator stop or settings change must cancel all queued retries.
         self._cancel_reconnect()
+        forced = False
         if self.rx is not None:
             self._receiver_stop_in_progress = True
             self.rx.stop()
@@ -563,7 +596,12 @@ class MainWindow(QMainWindow):
             # Advance generation before retiring the receiver: queued signals
             # must never append data to the next empty observation segment.
             self._rx_generation += 1
+            forced = getattr(self.rx, "forced_exit", False)
             self.rx = None
+            self._rx_receiving = False
+            self._rx_log("operator_stopped", reason=reason, forced=forced,
+                         last_block_utc=self._last_rx_block_utc)
+            self._rx_outage_started = None
             self._receiver_stop_in_progress = False
             self._rx_ended_reason = None
             self._rx_end_unexpected = False
@@ -575,6 +613,8 @@ class MainWindow(QMainWindow):
         self.integ.reset()
         self._begin_segment()
         self.dirty = True
+        if forced:
+            self.statusBar().showMessage("Stopped: stalled RTL-SDR process terminated; bias-tee state unverified.", 0)
         return True
 
     def toggle_rx(self):
@@ -606,6 +646,13 @@ class MainWindow(QMainWindow):
         self._rx_ended_reason = None
         self._rx_end_unexpected = False
         has_observation = self.integ.avg is not None
+        self._rx_receiving = False
+        if unexpected:
+            if self._rx_outage_started is None:
+                self._rx_outage_started = self._last_rx_block_monotonic or time.monotonic()
+            self._rx_log("acquisition_interrupted", reason=reason,
+                         last_block_utc=self._last_rx_block_utc,
+                         accepted_blocks=self.integ.n)
         self._abandon_background("Receiver ended before calibration completed")
         if not self._save_segment("receiver_interrupted" if unexpected else "receiver_finished"):
             self.statusBar().showMessage("Receiver stopped; unsaved observation retained for recovery; retry disabled", 0)
@@ -644,6 +691,18 @@ class MainWindow(QMainWindow):
             self.segment_pointing.update(mixed_pointing=False, pointing_changes=[],
                                          reference_method="first accepted spectrum receipt UTC (approximate)")
         self.integ.add(p, dt, float(self.cfg["integration_s"]))
+        if self.cfg.get("source") == "rtlsdr":
+            self._last_rx_block_utc = utc_stamp()
+            self._last_rx_block_monotonic = time.monotonic()
+            if not self._rx_receiving:
+                self._rx_receiving = True
+                if self._rx_outage_started is not None:
+                    self._rx_log("acquisition_resumed", attempt=self._reconnect_attempts,
+                                 seconds_since_previous_data=round(time.monotonic()-self._rx_outage_started, 3),
+                                 timing_note="Approximate gap between prior accepted block and resumed block, or failure recognition if no prior data")
+                    self._rx_outage_started = None
+                else:
+                    self._rx_log("first_accepted_block")
         # A continuously acquiring receiver is considered recovered. An early
         # disconnect still counts towards the bounded retry limit.
         if self._reconnect_attempts and self.integ.t_total >= 30.0:
@@ -673,6 +732,7 @@ class MainWindow(QMainWindow):
 
     def on_status(self, msg, err):
         if err:
+            self._rx_receiving = False
             self.rx_error = msg
             self.statusBar().showMessage(msg)
             if not self.kiosk and (self.cfg.get("source") != "rtlsdr" or not self.cfg.get("auto_reconnect", True)):
@@ -790,6 +850,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Start the receiver first", 4000)
             return
         if self.bg_progress is not None:
+            return
+        if self.cfg["source"] == "rtlsdr" and not self._rx_receiving:
+            self.statusBar().showMessage("Wait for valid receiver samples before calibration", 4000)
             return
         self._pending_bg_key = self._bg_key()
         self.last_bg_result = None
@@ -1064,10 +1127,16 @@ class MainWindow(QMainWindow):
         rx = self.rx is not None and self.rx.isRunning()
         if c["source"] == "simulator":
             rx_txt = "<span style='color:#ffb070'>SIMULATOR (demo)</span>"
+        elif self._retry_active:
+            rx_txt = "<span style='color:#ffb070'>Automatic reconnect pending</span>"
         elif self.rx_error:
-            rx_txt = f"<span style='color:#ff7070'>{self.rx_error[:140]}</span>"
-        elif rx:
+            rx_txt = f"<span style='color:#ff7070'>{html_utils.escape(self.rx_error[:140])}</span>"
+        elif rx and self.bg_progress is not None:
+            rx_txt = "<span style='color:#ffb070'>Calibrating</span>"
+        elif rx and self._rx_receiving:
             rx_txt = f"<span style='color:#90ffb0'>● receiving</span> {self.device_desc}"
+        elif rx:
+            rx_txt = "<span style='color:#ffb070'>Starting · waiting for data</span>"
         else:
             rx_txt = "<span style='color:#a0a8b8'>stopped</span>"
         plane = abs(s["b"])

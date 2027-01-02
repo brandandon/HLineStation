@@ -9,7 +9,7 @@ if not exist ".venv\Scripts\python.exe" (
   exit /b 1
 )
 ".venv\Scripts\python.exe" -m pip install pyinstaller
-".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --name HLineStation ^
+".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --console --name HLineStation ^
   --icon assets\hline_icon.ico ^
   --add-data "data;data" --add-data "drivers;drivers" --add-data "assets;assets" ^
   HLineStation.py
